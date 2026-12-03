@@ -1260,7 +1260,7 @@ class Scheduler:
             return None
         return request.block_table, new_slot
 
-    def _widen_ratio4_block_table(self, request: InferenceRequest) -> None:
+    def _widen_ratio4_block_table(self, request: InferenceRequest) -> None | bool:
         """Keep the ratio-4 compressed table wide enough.
 
         The Compressor writes ``min(T, T / 4 + B)`` rows into the ratio-4 cache
@@ -1299,8 +1299,7 @@ class Scheduler:
             table.append(manager._allocate_block().block_id)
         request.ratio4_block_table = table
 
-
-    def _widen_state_block_tables(self, request: InferenceRequest) -> None:
+    def _widen_state_block_tables(self, request: InferenceRequest) -> None | bool:
         """Keep the Compressor state tables one block ahead of the token count.
 
         The vendor Compressor addresses its state cache as
