@@ -364,8 +364,17 @@ class BasicLLMProcessor(InfinilmProcessor):
                 cached_lens.append(num_cached)
                 position_ids.append(seq_len - 1)
 
-            # Pad block_table to same length
-            padded_block_table = req.block_table + [-1] * (
+            # Pad block_table with 0, not -1.  deepseek_v4_for_causal_lm.cpp
+            # falls back to metadata.block_tables whenever the state table for a
+            # compression ratio is absent, so this KV table can reach the
+            # Compressor.  Its ReadFromCacheState computes
+            #   stateOffset = idInBlockTable * stateCacheStrideDim0 + ...
+            # with no ``!= 0`` guard, so a -1 pad is widened to
+            # 0xFFFFFFFFFFFFFFFF and overflows the 48-bit GM address
+            # ("The GM address accessed by scalar exceeds 48 bits", EZ9999).
+            # Padded columns belong to no live sequence, so an in-range block id
+            # (0) keeps them unreachable.
+            padded_block_table = req.block_table + [0] * (
                 max_block_table_len - len(req.block_table)
             )
             block_tables.append(padded_block_table)
@@ -373,13 +382,30 @@ class BasicLLMProcessor(InfinilmProcessor):
                 tables.append(getattr(req, field_name[:-1]))
             cu_seqlens.append(cu_seqlens[-1] + seq_len)
 
-        def padded_deepseek_v4_table(field_name):
+        def padded_deepseek_v4_table(field_name, seq_lens_list=None):
             tables = deepseek_v4_block_tables[field_name]
             if not tables:
                 return None
-            width = max(len(table) for table in tables)
+            # The vendor Compressor indexes its state table with the ABSOLUTE
+            # sequence position:
+            #   idInBlockTable = blockTableGm[batchIdx * width + past / blockSize]
+            # (compressor_block_vec_full_load.h:681-683 / 714-716).  A table
+            # whose length trails past/blockSize (because some paths allocate
+            # slots by num_new_tokens only, or _widen_state_block_tables missed
+            # this path) makes that read land in the NEXT request's row -- and
+            # on the last row it walks off the tensor end and turns the
+            # garbage into a state-cache GM offset ("scalar exceeds 48 bits",
+            # EZ9999).  Size the table so every row can address its own
+            # past/blockSize, and keep one extra column of headroom so a step
+            # starting exactly on a block boundary is covered too.
+            # The scheduler now allocates the real blocks (see
+            # SpeculativeCacheOps.verify_batch and _widen_state_block_tables);
+            # this layer only pads the batch to a common width, so a single
+            # extra column of zeros is all that is needed to keep the
+            # Compressor's absolute-position probe inside the tensor.
+            width = max(len(t) for t in tables) + 1
             return self._tensor_from_list(
-                [table + [-1] * (width - len(table)) for table in tables],
+                [table + [0] * (width - len(table)) for table in tables],
                 dtype=infinicore.int32,
             )
         return {
@@ -392,10 +418,18 @@ class BasicLLMProcessor(InfinilmProcessor):
             "input_offsets": self._tensor_from_list(seq_offsets, dtype=infinicore.int32),
             "cu_seqlens": self._tensor_from_list(cu_seqlens, dtype=infinicore.int32),
             "block_tables": self._tensor_from_list(block_tables, dtype=infinicore.int32),
-            "ratio4_block_tables": padded_deepseek_v4_table("ratio4_block_tables"),
-            "ratio128_block_tables": padded_deepseek_v4_table("ratio128_block_tables"),
-            "state4_block_tables": padded_deepseek_v4_table("state4_block_tables"),
-            "state128_block_tables": padded_deepseek_v4_table("state128_block_tables"),
+            "ratio4_block_tables": padded_deepseek_v4_table(
+                "ratio4_block_tables", seq_lens
+            ),
+            "ratio128_block_tables": padded_deepseek_v4_table(
+                "ratio128_block_tables", seq_lens
+            ),
+            "state4_block_tables": padded_deepseek_v4_table(
+                "state4_block_tables", seq_lens
+            ),
+            "state128_block_tables": padded_deepseek_v4_table(
+                "state128_block_tables", seq_lens
+            ),
             "slot_mapping": self._tensor_from_list(slot_mapping, dtype=infinicore.int64),
             "temperature": temperature,
             "top_k": top_k,

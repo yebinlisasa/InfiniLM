@@ -41,6 +41,18 @@ protected:
     infinilm::runtime::Size tp_size_ = 1;
 };
 
+// WoALinear: row-parallel output sharding for a projection whose *input* is a
+// complete activation that must not be split (DeepSeek-V4 wo_a consumes the whole
+// o_groups * head_dim attention block). Only dim0 is sharded, so the loader restores
+// the checkpoint's [out, in] rows for this rank while the input width stays intact.
+class WoALinear : public BaseLinear {
+public:
+    WoALinear(infinilm::runtime::Runtime &runtime, size_t in_features, size_t out_features,
+              std::shared_ptr<infinilm::quantization::BaseQuantization> quantization,
+              bool bias, const infinilm::runtime::DataType &dtype,
+              infinilm::runtime::Size tp_rank, infinilm::runtime::Size tp_size);
+};
+
 class RowParallelLinear : public BaseLinear {
 public:
     // Runtime-first supply.

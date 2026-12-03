@@ -149,6 +149,11 @@ std::vector<infinilm::runtime::Tensor> allocate_cache_tensors(
         runtime, ratio4_layers.size(), 7,
         {num_blocks * (block_size / state4_block_size), state4_block_size, 2 * q_lora_rank},
         infinilm::runtime::DataType::kFloat32);
+    // ratio-128 compressors project to compressed_rank = q_lora_rank / 2
+    // (checkpoint: layers.3 attn.compressor.wkv.weight is [512, 4096],
+    // ape is [128, 512]); the state per slot is 2 * coff * head_dim =
+    // 2 * compressed_rank. The vendor Compressor validates
+    // state_cache.shape()[2] == 2 * coff * head_dim, hence q_lora_rank here.
     auto ratio128_state_views = allocate_chunked_layer_views(
         runtime, ratio128_layers.size(), 14,
         {num_blocks * (block_size / state128_block_size), state128_block_size, q_lora_rank},

@@ -74,6 +74,15 @@ struct AttentionMetadata {
     // for incomplete groups; scattering those corrupts shared cache memory.
     std::optional<size_t> compressed_rows_ratio4;
     std::optional<size_t> compressed_rows_ratio128;
+    // Completed compressed groups only (no in-flight reserve). `rows` sizes the
+    // buffers; `emitted` decides whether a scatter has any real destination.
+    std::optional<size_t> compressed_rows_ratio4_emitted;
+    std::optional<size_t> compressed_rows_ratio128_emitted;
+    // True when this forward samples every position (MTP speculative verify).
+    // The MTP verify step advances two tokens at once, so it can cross a
+    // compression-group boundary while emitting zero completed groups; the
+    // compressor path must then be skipped entirely (see the MTP fix).
+    bool sample_all_positions{false};
 
     AttentionMetadata() = default;
 
@@ -130,6 +139,9 @@ struct DeepseekV4CompressorMetadataState {
     infinilm::runtime::Tensor sin;
     infinilm::runtime::Tensor slots;
     bool ready{false};
+    // Set once per forward so the metadata kernel reruns for this step even
+    // when the buffer geometry is unchanged.
+    bool force_refresh{false};
 };
 
 struct DeepseekV4RopeState {

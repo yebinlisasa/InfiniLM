@@ -2,6 +2,30 @@
 Inference Server - HTTP API server for LLM inference.
 """
 
+# ---------------------------------------------------------------------------
+# libnnopbase.so TLS preload (must run before any torch / numpy import).
+#
+# libnnopbase.so carries a ~92KB TLS segment (g_cacheBuf 64KB, g_hashBuf 8KB,
+# ...).  If it is dlopen'ed after most other libraries, glibc has already fixed
+# dl_tls_static_size, so threads created earlier keep the old TLS block size and
+# BlockCache::get_instance()::blockCache_ reads out of bounds (observed value
+# 0x1000), then CacheAllocImpl dereferences the wild pointer -> SIGSEGV.
+# Loading it at the earliest possible point makes every later thread allocate a
+# full-size TLS block.
+# ---------------------------------------------------------------------------
+def _preload_nnopbase_for_tls():
+    try:
+        import ctypes
+        ctypes.CDLL("libnnopbase.so", mode=ctypes.RTLD_GLOBAL)
+        return True
+    except Exception as _e:  # noqa: BLE001
+        import sys as _sys
+        print(f"[tls-preload] libnnopbase preload skipped: {_e}", file=_sys.stderr)
+        return False
+
+
+_PRELOADED_NNOPBASE = _preload_nnopbase_for_tls()
+
 import asyncio
 import json
 import logging

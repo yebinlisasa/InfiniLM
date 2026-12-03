@@ -120,6 +120,24 @@ class ModelRunner:
                 max_batch_size=config.max_batch_size,
             )
             logger.info(f"Using Paged KV Cache with num_blocks={config.num_blocks}")
+            # DeepSeek V4 compressor state tables are append-only (never
+            # reclaimed until the request retires) and the scheduler gives each
+            # manager `num_blocks` physical slots, so a request cannot grow past
+            # num_blocks state blocks. Mark them so BlockManager.append_slots
+            # refuses instead of RuntimeError-ing into a fail-stop.
+            try:
+                import os as _os
+                _bs = int(config.block_size or 0)
+                _s4 = int(_os.environ.get("INFINILM_DSV4_STATE4_BLOCK_SIZE", "32") or 32)
+                _s128 = int(_os.environ.get("INFINILM_DSV4_STATE128_BLOCK_SIZE", "32") or 32)
+                _cfg_max_len = int(getattr(config, "max_new_tokens", 0) or 0)
+            except (TypeError, ValueError):
+                _bs, _s4, _s128, _cfg_max_len = 0, 32, 32, 0
+            if _bs > 0 and _s4 > 0 and _s128 > 0:
+                setattr(cache_config, "state_tokens_per_block", {
+                    "state4": (_bs // _s4 if _bs % _s4 == 0 else 0),
+                    "state128": (_bs // _s128 if _bs % _s128 == 0 else 0),
+                })
         else:
             raise ValueError(f"Unsupported cache_type: {config.cache_type}")
 

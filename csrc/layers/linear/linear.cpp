@@ -32,6 +32,14 @@ Linear::Linear(infinilm::runtime::Runtime &runtime, size_t in_features, size_t o
     : BaseLinear(runtime, in_features, out_features, quantization, bias, dtype, -1, 0, 1) {
 }
 
+WoALinear::WoALinear(infinilm::runtime::Runtime &runtime, size_t in_features, size_t out_features,
+                       std::shared_ptr<infinilm::quantization::BaseQuantization> quantization,
+                       bool bias, const infinilm::runtime::DataType &dtype,
+                       infinilm::runtime::Size tp_rank, infinilm::runtime::Size tp_size)
+    : BaseLinear(runtime, in_features, out_features, quantization, bias, dtype,
+                 0, static_cast<int>(tp_rank), static_cast<int>(tp_size), -1) {
+}
+
 ColumnParallelLinear::ColumnParallelLinear(infinilm::runtime::Runtime &runtime, size_t in_features, size_t out_features, bool bias,
                                            const infinilm::runtime::DataType &dtype,
                                            infinilm::runtime::Size tp_rank, infinilm::runtime::Size tp_size,

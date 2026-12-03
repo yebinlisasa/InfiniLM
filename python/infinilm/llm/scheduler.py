@@ -253,7 +253,14 @@ class Scheduler:
             self.cache_manager = SlidingWindowBlockManager(num_blocks, block_size, 128)
             self.swa_cache_manager = self.cache_manager
             self.ratio4_cache_manager = BlockManager(num_blocks, block_size * 4)
+            # The ratio tables address the vendor Compressor's compressed-KV /
+            # state slots by absolute position (curSeqIdx / blockSize), so they
+            # are request-owned and never re-readable by another request.
+            # Give them the same contract as the state tables: real reclaim on
+            # retire, and "stop accepting tokens" instead of RuntimeError.
+            self.ratio4_cache_manager.state_tokens_per_block = 1
             self.ratio128_cache_manager = BlockManager(num_blocks, block_size * 128)
+            self.ratio128_cache_manager.state_tokens_per_block = 1
             state4_block_size = int(
                 os.getenv("INFINILM_DSV4_STATE4_BLOCK_SIZE", "4")
             )
@@ -264,15 +271,34 @@ class Scheduler:
                 raise ValueError(
                     "DeepSeek V4 state block sizes must divide block_size"
                 )
-            self.state4_cache_manager = SlidingWindowBlockManager(
+            # DeepSeek V4 compressor state is NOT sliding-window: every
+            # historical state block stays reachable, so recycling old blocks
+            # (marking them -1) makes the vendor Compressor compute addresses
+            # from a -1 block id and fault with MTE invalid-GM-address.
+            # Use a plain BlockManager: append-only tables, lifetime bound to
+            # the request reference count.
+            self.state4_cache_manager = BlockManager(
                 num_blocks * (block_size // state4_block_size),
                 state4_block_size,
-                8,
             )
-            self.state128_cache_manager = SlidingWindowBlockManager(
+            self.state4_cache_manager.state_tokens_per_block = (
+                block_size // state4_block_size
+            )
+            self.state128_cache_manager = BlockManager(
                 num_blocks * (block_size // state128_block_size),
                 state128_block_size,
-                128,
+            )
+            self.state128_cache_manager.state_tokens_per_block = (
+                block_size // state128_block_size
+            )
+            logger.info(
+                "DeepSeek V4 state block capacity: state4=%d blocks x %d tok, "
+                "state128=%d blocks x %d tok (num_blocks=%d)",
+                self.state4_cache_manager.num_blocks,
+                state4_block_size,
+                self.state128_cache_manager.num_blocks,
+                state128_block_size,
+                num_blocks,
             )
         self.has_mamba_cache = has_mamba_cache
         self.mamba_cache_manager = (
@@ -980,7 +1006,16 @@ class Scheduler:
 
             # Decode phase: allocate slot for newly generated token
             if self.enable_deepseek_v4_cache:
-                req.block_table, new_slot = self._append_deepseek_v4_slots(req)
+                appended = self._append_deepseek_v4_slots(req)
+                if appended is None:
+                    # State/ratio table capacity reached: retire this request
+                    # with the tokens it already produced rather than taking the
+                    # whole step thread (and every in-flight request) down.
+                    req.status = RequestStatus.FINISHED
+                    req.finish_reason = FinishReason.LENGTH
+                    self.complete_requests([req])
+                    continue
+                req.block_table, new_slot = appended
             else:
                 req.block_table, new_slot = self.cache_manager.append_slot(
                     req.block_table, req.get_total_length()
@@ -1192,18 +1227,137 @@ class Scheduler:
         main_table, slot_mapping = allocations[0][1]
         for field_name, (table, _) in allocations:
             setattr(request, field_name, table)
+        # Both helpers report "table momentarily short" as None so the caller
+        # defers the request instead of indexing past the table width.
+        if self._widen_ratio4_block_table(request) is None:
+            return None
+        if self._widen_state_block_tables(request) is None:
+            return None
         return main_table, slot_mapping
 
     def _append_deepseek_v4_slots(self, request: InferenceRequest):
+        # A compressor state table is append-only and cannot grow past its
+        # physical capacity. ``append_slot`` signals that by returning None;
+        # surface it as "defer this step" instead of letting the RuntimeError
+        # fail-stop the whole engine (the request then simply finishes with the
+        # tokens it already produced).
         new_slot = None
         for manager, field_name in self._deepseek_v4_cache_groups():
-            table, slot = manager.append_slot(
+            allocation = manager.append_slot(
                 getattr(request, field_name), request.get_total_length()
             )
+            if allocation is None:
+                return None
+            table, slot = allocation
             setattr(request, field_name, table)
             if new_slot is None:
                 new_slot = slot
+        # Both helpers report "table momentarily short" as None so the caller
+        # defers the request instead of indexing past the table width.
+        if self._widen_ratio4_block_table(request) is None:
+            return None
+        if self._widen_state_block_tables(request) is None:
+            return None
         return request.block_table, new_slot
+
+    def _widen_ratio4_block_table(self, request: InferenceRequest) -> None:
+        """Keep the ratio-4 compressed table wide enough.
+
+        The Compressor writes ``min(T, T / 4 + B)`` rows into the ratio-4 cache
+        (the vendor tiling requires exactly that many ropeCos rows), while
+        ``ceil(T / 4)`` blocks cover only ``T / 4`` of them when the sequence
+        length is a multiple of the compression ratio. The extra row belongs to
+        the block that completes on the next compressed boundary, so the table
+        must not be truncated to ``ceil(T / 4)`` by ``allocate_slots``.
+        """
+        manager = self.ratio4_cache_manager
+        if manager is None:
+            return
+        max_step_tokens = int(
+            os.getenv("INFINILM_DSV4_MAX_STEP_TOKENS", "2") or 2
+        )
+        if max_step_tokens < 1:
+            max_step_tokens = 1
+        table = list(request.ratio4_block_table)
+        # Same headroom proof as the state tables: a step appends positions
+        # [past, past + max_step) and the kernel probes every one of them,
+        # so the table must cover past + max_step - 1.
+        needed = (
+            request.get_total_length() + max_step_tokens - 1
+        ) // manager.block_size + 1
+        if len(table) >= needed:
+            return
+        if not manager.can_allocate(needed - len(table)):
+            # Capacity is momentarily short, so never leave the table short (the
+            # vendor kernel indexes blockTable[batchIdx * width + curSeqIdx /
+            # blockSize] and would read the next request's row).  Report it the
+            # same way the state tables do -- return None so the caller defers
+            # the request -- instead of raising, which would fail-stop the step
+            # thread and kill the whole in-flight batch.
+            return None
+        for _ in range(needed - len(table)):
+            table.append(manager._allocate_block().block_id)
+        request.ratio4_block_table = table
+
+
+    def _widen_state_block_tables(self, request: InferenceRequest) -> None:
+        """Keep the Compressor state tables one block ahead of the token count.
+
+        The vendor Compressor addresses its state cache as
+        ``blockTable[batchIdx * maxBlockNumPerBatch + seqIdx / stateBlockSize]``
+        (compressor_block_vec_full_load.h:681-683) where ``seqIdx`` is an
+        absolute sequence position.  A step appends ``step_tokens`` positions
+        ``[past, past + step_tokens)``, so the kernel probes block
+        ``(past + step_tokens - 1) / stateBlockSize`` -- one block past
+        ``past / stateBlockSize`` whenever the step straddles a block boundary.
+
+        MTP verification advances two tokens per step (draft + target), which
+        makes that straddle reachable at *any* ``past`` congruent to
+        ``stateBlockSize - 1`` (e.g. past=63 -> positions 63,64 -> block 2 of a
+        table holding only blocks 0,1).  Sizing the table from ``past`` alone
+        therefore under-addresses and the kernel reads an int32 past the tensor
+        end, then treats it as a state-cache block id -> MTE invalid GM address
+        / EZ9999.  Reserve the worst-case step length so the table always
+        covers the probe: ``ceil((past + max_step) / stateBlockSize)``, which
+        is ``(past + max_step) // stateBlockSize + 1`` for integer maths.
+
+        ``_widen_ratio4_block_table`` already applies a ``+1`` headroom for the
+        ratio-4 table; the state tables need the same treatment, with the
+        MTP verify step accounted for.
+        """
+        max_step_tokens = int(
+            os.getenv("INFINILM_DSV4_MAX_STEP_TOKENS", "2") or 2
+        )
+        if max_step_tokens < 1:
+            max_step_tokens = 1
+        for manager, field_name in (
+            (self.state4_cache_manager, "state4_block_table"),
+            (self.state128_cache_manager, "state128_block_table"),
+        ):
+            if manager is None:
+                continue
+            table = list(getattr(request, field_name))
+            needed = (
+                request.get_total_length() + max_step_tokens
+            ) // manager.block_size + 1
+            if len(table) >= needed:
+                continue
+            if not manager.can_allocate(needed - len(table)):
+                # State-table capacity reached: the pool cannot hold another
+                # request's full-width table right now.  Surface it exactly like
+                # append_slot does -- return None so the caller defers the
+                # request -- instead of raising, which would fail-stop the step
+                # thread and kill every other request in flight with
+                # "AsyncLLMEngine is not running or stopping".
+                #
+                # The caller (_append_deepseek_v4_slots) propagates None and
+                # schedule() retires only this request with FinishReason.LENGTH,
+                # leaving the engine alive; the remaining requests keep running
+                # as blocks are reclaimed on retire.
+                return None
+            for _ in range(needed - len(table)):
+                table.append(manager._allocate_block().block_id)
+            setattr(request, field_name, table)
 
     def _free_deepseek_v4_tables(self, request: InferenceRequest) -> None:
         for manager, field_name in self._deepseek_v4_cache_groups():
@@ -1368,12 +1522,9 @@ class Scheduler:
             self.cache_manager.recycle_before(
                 num_computed_tokens, request.block_table
             )
-            self.state4_cache_manager.recycle_before(
-                num_computed_tokens, request.state4_block_table
-            )
-            self.state128_cache_manager.recycle_before(
-                num_computed_tokens, request.state128_block_table
-            )
+            # Compressor state tables are append-only (BlockManager): they hold
+            # every historical state block for the request lifetime and are
+            # released via the request reference count, never recycled to -1.
         if not self.enable_prefix_caching or self.has_mamba_cache:
             return
 

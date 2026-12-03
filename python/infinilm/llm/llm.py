@@ -27,6 +27,7 @@ from infinilm.llm.request import (
     FinishReason,
     InferenceRequest,
     RequestOutput,
+    RequestStatus,
     TokenOutput,
 )
 from infinilm.llm.sampling_params import SamplingParams
@@ -493,6 +494,13 @@ class LLMEngine:
                     req.generated_text = req.generated_text[: -len(stop_str)]
                     req.finish_reason = FinishReason.STOP_STRING
                     return True
+
+        # A request the scheduler had to retire before its step could reserve
+        # another slot (DeepSeek V4 compressor state tables are append-only and
+        # bounded by num_blocks x state_block_size tokens) is flagged FINISHED
+        # before its last sampled token reaches this commit path.
+        if req.status == RequestStatus.FINISHED:
+            return True
 
         max_tokens = req.sampling_params.max_tokens
         if max_tokens and req.get_num_generated_tokens() >= max_tokens:

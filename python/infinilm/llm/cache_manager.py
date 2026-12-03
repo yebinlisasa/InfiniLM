@@ -215,7 +215,17 @@ class BlockManager:
         max_num_tokens = start_num_tokens + num_slots - 1
         required_blocks = (max_num_tokens + self.block_size - 1) // self.block_size
         additional_blocks = max(required_blocks - len(block_table), 0)
-        if not self.can_allocate(additional_blocks) and not self.try_free_blocks(
+        # Only the sliding-window KV manager can reclaim ("try_free_blocks").
+        # The DeepSeek V4 compressor state tables are append-only: growing one
+        # past the pool is unrecoverable, so a request that has reached its
+        # state-table capacity must stop (accepted tokens) instead of raising
+        # RuntimeError, which would fail-stop the whole engine.
+        if hasattr(self, "state_tokens_per_block"):
+            if required_blocks > self.num_blocks:
+                return None
+            if not self.can_allocate(additional_blocks):
+                return None
+        elif not self.can_allocate(additional_blocks) and not self.try_free_blocks(
             additional_blocks
         ):
             raise RuntimeError("No available cache blocks")
@@ -422,7 +432,12 @@ class BlockManager:
                         "NSA append requires private unpublished tail; COW absent"
                     )
         if (num_tokens - 1) % self.block_size == 0:
-            if not self.free_block_ids and not self.try_free_blocks(1):
+            # State managers cannot reclaim: report "defer" (None) instead of
+            # raising, so one exhausted request never fail-stops the engine.
+            if getattr(self, "state_tokens_per_block", None) is not None:
+                if len(block_table) >= self.num_blocks or not self.can_allocate(1):
+                    return None
+            elif not self.free_block_ids and not self.try_free_blocks(1):
                 raise RuntimeError("No available cache blocks")
             block_table.append(self._allocate_block().block_id)
 
@@ -431,11 +446,21 @@ class BlockManager:
         return block_table, last_block_id * self.block_size + offset
 
     def free_blocks(self, block_table: Sequence[int]) -> None:
-        """Release request references while retaining computed blocks for reuse."""
+        """Release request references while retaining computed blocks for reuse.
+
+        Only managers that can actually reuse a released block (sliding-window
+        KV / compressed KV prefix cache) keep it populated.  A DeepSeek V4
+        compressor state table is append-only and never re-readable by another
+        request, so its blocks are returned to the free list outright; keeping
+        them "computed" just leaks the whole (small) pool.
+        """
+        reclaim = getattr(self, "state_tokens_per_block", None) is not None
         for block_id in reversed(block_table):
             block = self.blocks[block_id]
             assert block.ref_count > 0, "block ref_count must be greater than 0"
             block.ref_count -= 1
+            if reclaim and block.ref_count == 0:
+                self._deallocate_block(block_id)
 
     def try_free_blocks(self, num_required: int) -> bool:
         """Evict unreferenced blocks until the requested capacity is available."""

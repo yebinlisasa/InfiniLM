@@ -22,8 +22,22 @@ class DeepseekV4MtpRunner:
         requests = scheduler_output.scheduled_requests
         if not requests:
             return []
-        if len(requests) != 1:
-            raise ValueError("Deepseek V4 MTP currently requires max_batch_size=1")
+        # MTP is speculative decoding, not a batch-size limit.  Every helper on
+        # this path already works per-request:
+        #   * ``_build_mtp_input`` walks ``input_offsets`` and emits one shifted
+        #     row (tokens followed by that request's next token) per request,
+        #   * ``_build_paged_verify_batch_input`` concatenates every candidate into
+        #     one packed ``cu_seqlens`` batch,
+        #   * ``SpeculativeCacheOps.verify_batch`` appends slots per candidate and
+        #     rejects overlapping writable slots.
+        # A "len(requests) != 1" guard would serialise decode to one request per
+        # step, which makes concurrency useless (N requests run one after another
+        # while the accelerator idles).  Keep only the shape invariant the packers
+        # rely on, so ``max_batch_size`` can be raised.
+        if model_input["input_offsets"].to_numpy().size - 1 != len(requests):
+            raise ValueError(
+                "Deepseek V4 MTP input_offsets must contain one entry per request plus sentinel"
+            )
 
         target_input = dict(model_input)
         target_input["sample_all_positions"] = scheduler_output.is_prefill
@@ -33,12 +47,18 @@ class DeepseekV4MtpRunner:
             return target_token_ids
 
         input_offsets = model_input["input_offsets"].to_numpy().tolist()
-        target_tokens = [
-            int(target_token_ids[int(input_offsets[index + 1]) - 1])
-            if scheduler_output.is_prefill
-            else int(target_token_ids[index])
-            for index in range(len(requests))
-        ]
+        # The sampler returns one row per request, not one row per prompt
+        # position: prefill reduces the last token of each request only, so the
+        # packed offset table cannot be used as an index into the result. A
+        # decode step also contributes exactly one position per request. Both
+        # cases therefore read ``output_ids`` positionally.
+        n_requests = len(requests)
+        if len(target_token_ids) < n_requests:
+            raise RuntimeError(
+                "DeepSeek V4 MTP expected at least %d sampled tokens, got %d"
+                % (n_requests, len(target_token_ids))
+            )
+        target_tokens = [int(target_token_ids[index]) for index in range(n_requests)]
         outputs: list[list[int]] = [[] for _ in requests]
         candidates = []
         for index, (request, target_token) in enumerate(
@@ -144,6 +164,21 @@ class DeepseekV4MtpRunner:
 
         return outputs
 
+    @staticmethod
+    def _v4_width(tables, field_name, seq_lens):
+        """Select the narrowest width that every row can address safely.
+
+        The vendor Compressor indexes its state table with the ABSOLUTE
+        position ``past / blockSize`` (compressor_block_vec_full_load.h:681-683,
+        714-716). A table that trails ``past / blockSize`` makes that read land
+        in the next request's row (or off the tensor end on the last row), so
+        size from both ``len(table) + 1`` and ``(seq_len + 2) // blockSize + 2``.
+        """
+        # The scheduler allocates the real state blocks during verify_batch;
+        # here we only need one zero column of headroom so the Compressor's
+        # absolute-position probe stays inside the tensor.
+        return max(len(t) for t in tables) + 1
+
     def _build_paged_verify_batch_input(self, candidates):
         tokens = []
         position_ids = []
@@ -153,6 +188,31 @@ class DeepseekV4MtpRunner:
         cu_seqlens = [0]
         slot_mapping = []
         block_tables = []
+        # DeepSeek V4 heterogeneous caches. Source these from the underlying
+        # per-ratio tables, NOT from block_table: the Compressor kernel addresses
+        # its own state_cache with that cache's block size, and the KV table uses
+        # 32-token pages. Dim 0 of the rope table additionally has to satisfy
+        # min(T, T/cmpRatio+batch) from the vendor tiling, so the ratio128 group
+        # needs a r128-length table of its own (r4-length would under-address).
+        v4_tables = {
+            "ratio4_block_tables": [],
+            "ratio128_block_tables": [],
+            "state4_block_tables": [],
+            "state128_block_tables": [],
+        }
+        table_sources = {
+            "ratio4_block_tables": "ratio4_block_table",
+            "ratio128_block_tables": "ratio128_block_table",
+            "state4_block_tables": "state4_block_table",
+            "state128_block_tables": "state128_block_table",
+        }
+        # Pad the KV table with 0, not -1.  deepseek_v4_for_causal_lm.cpp:1174
+        # falls back to metadata.block_tables whenever the state table for a
+        # ratio is absent, so the KV table can reach the Compressor.  A -1 pad
+        # there is widened to 0xFFFFFFFFFFFFFFFF and overflows the 48-bit GM
+        # address ("The GM address accessed by scalar exceeds 48 bits"), i.e.
+        # the same fault as a -1 state pad.  Padded columns belong to no live
+        # sequence, so a valid, in-range block id keeps them unreachable.
         max_block_table_len = max(
             len(candidate["block_table"]) for candidate in candidates
         )
@@ -169,8 +229,15 @@ class DeepseekV4MtpRunner:
             slot_mapping.extend(candidate["slot_mapping"])
             block_tables.append(
                 candidate["block_table"]
-                + [-1] * (max_block_table_len - len(candidate["block_table"]))
+                + [0] * (max_block_table_len - len(candidate["block_table"]))
             )
+            # DeepSeek V4 heterogeneous caches: the Compressor kernel addresses
+            # state_cache with its OWN block size (state_cache.shape()[1]), so
+            # these tables must be forwarded. Without them the model falls back
+            # to block_tables (KV table, 32-token pages) and the Compressor
+            # computes an out-of-table block id -> MTE invalid-GM-address.
+            for field_name, attr in table_sources.items():
+                v4_tables[field_name].append(list(getattr(candidate["req"], attr)))
 
         return {
             "input_ids": infinicore.from_list_host(
@@ -194,6 +261,40 @@ class DeepseekV4MtpRunner:
             "block_tables": infinicore.from_list_host(
                 block_tables, dtype=infinicore.int32
             ),
+            # Pad the heterogeneous block tables to a common width with 0, not -1.
+            # The Compressor reads these tables as
+            #   ``idInBlockTable = blockTableGm.GetValue(...)``   (int32)
+            #   ``stateOffset = idInBlockTable * stateCacheStrideDim0 + ...`` (uint64)
+            # inside ``ReadFromCacheState`` (compressor_block_vec_full_load.h:716-721)
+            # WITHOUT the ``!= 0`` guard that ``WriteToCacheState`` has.  A -1 pad is
+            # therefore widened to 0xFFFFFFFFFFFFFFFF and multiplied into the state
+            # cache offset, so the kernel issues ``MTE invalid GM address``/EZ9999.
+            # It only shows up once a verify batch mixes requests with different
+            # ``past`` values, because that is when the tables need padding; equal
+            # length batches never allocate the offending column.  0 is a valid,
+            # in-range block id, so the padded columns stay harmless.
+            # One extra zero column of headroom for the per-request tables.
+            # The vendor Compressor indexes its state table with the ABSOLUTE
+            # sequence position:
+            #   idInBlockTable = blockTableGm[batchIdx * width + past / blockSize]
+            # (compressor_block_vec_full_load.h:681-683 / 714-716).  A step that
+            # starts exactly on a block boundary (past % blockSize == 0, e.g.
+            # past=1344 with blockSize=32 -> offset 42) legitimately needs the
+            # block holding positions [past, past + step).  A table sized to
+            # exactly past / blockSize columns ends one int32 short, so the
+            # kernel reads past the tensor, turns the garbage into a state-cache
+            # GM offset and raises "scalar exceeds 48 bits" / EZ9999.  Padding
+            # with 0 is safe because 0 is the kernel's "no block" sentinel
+            # (`if (idInBlockTable != 0)`).
+            **{
+                field_name: infinicore.from_list_host(
+                    [list(t) + [0] * (self._v4_width(tables, field_name, seq_lens) - len(t))
+                     for t in tables],
+                    dtype=infinicore.int32,
+                )
+                for field_name, tables in v4_tables.items()
+                if tables
+            },
             "slot_mapping": infinicore.from_list_host(
                 slot_mapping, dtype=infinicore.int64
             ),

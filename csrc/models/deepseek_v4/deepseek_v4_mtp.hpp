@@ -36,7 +36,11 @@ private:
     std::shared_ptr<infinilm::layers::RMSNorm> hnorm_;
     std::shared_ptr<infinilm::layers::linear::ReplicatedLinear> e_proj_;
     std::shared_ptr<infinilm::layers::linear::ReplicatedLinear> h_proj_;
-    std::shared_ptr<infinilm::layers::linear::ReplicatedLinear> head_;
+    // MTP head is column-parallel exactly like the main lm_head: each rank keeps
+    // only its [vocab / tp, hidden] slice, so the prefill Gemm output stays at
+    // rows * (vocab / tp) instead of rows * vocab. The logits() caller gathers
+    // the shards back into a full-vocab tensor before sampling.
+    std::shared_ptr<infinilm::layers::linear::ColumnParallelLinear> head_;
     std::shared_ptr<infinilm::layers::RMSNorm> norm_;
     std::shared_ptr<infinilm::layers::Embedding> emb_;
     infinilm::weights::Weight hc_attn_fn_;
@@ -51,6 +55,8 @@ private:
     infinilm::runtime::Tensor hc_head_rms_weight_;
     size_t hidden_size_{0};
     size_t hc_mult_{4};
+    infinilm::runtime::Size tp_rank_{0};
+    infinilm::runtime::Size tp_size_{1};
     double norm_eps_{1e-6};
     double hc_eps_{1e-6};
 };

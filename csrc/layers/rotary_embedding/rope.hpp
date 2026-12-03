@@ -101,6 +101,13 @@ public:
     const Tensor &interleaved_sin_cache() const { return interleaved_sin_cache_; }
     const Tensor &interleaved_inverse_sin_cache() const { return interleaved_inverse_sin_cache_; }
     const Tensor &interleaved_cos_cache() const { return interleaved_cos_cache_; }
+    // FP32 mirrors of the interleaved tables, built only when
+    // materialize_interleaved_cache is set. The vendor Compressor kernel
+    // accepts ropeSin/ropeCos only as DT_FLOAT (see the DTYPE_SUPPORT_MAP in
+    // compressor_tiling.h), so the compressor path must not consume the
+    // bf16 tables used by the attention path.
+    const Tensor &compressor_sin_cache() const { return compressor_sin_cache_; }
+    const Tensor &compressor_cos_cache() const { return compressor_cos_cache_; }
 
     // String representation
     std::string extra_repr() const;
@@ -113,6 +120,8 @@ protected:
     infinilm::runtime::Tensor interleaved_sin_cache_;
     infinilm::runtime::Tensor interleaved_inverse_sin_cache_;
     infinilm::runtime::Tensor interleaved_cos_cache_;
+    infinilm::runtime::Tensor compressor_sin_cache_;
+    infinilm::runtime::Tensor compressor_cos_cache_;
 
 private:
     infinilm::runtime::Device device_;

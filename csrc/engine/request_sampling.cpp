@@ -2,6 +2,7 @@
 
 #include "runtime/runtime.hpp"
 #include "runtime/utils.hpp"
+#include "runtime/custom_types.h"
 
 #include "../execution/submit.hpp"
 
@@ -11,6 +12,7 @@
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <vector>
 
 namespace infinilm::engine {
 
@@ -41,17 +43,89 @@ void sample_request_token(
     if (greedy) {
         INFINILM_ASSERT((logits->ndim() == 1 || batched) && logits->numel() > 0);
         INFINILM_ASSERT(indices->numel() == num_rows);
-        auto flat_indices = indices->view({num_rows});
+
+        // Greedy reduction on the host.
+        //
+        // The device path used to submit `infini::ops::Argmax` (aclnnMaxDim).
+        // On CANN 9.1.0 that operator corrupts the process heap even for a
+        // plain `[129280]` BF16 operand: a standalone ACLNN program returns
+        // success, but glibc aborts on exit with "corrupted size vs.
+        // prev_size in fastbins", and the long-running server dies with
+        // SIGSEGV on the next heap touch. The corruption reproduces with FP32,
+        // with a workspace enlarged by 1 MB and with guards around the
+        // descriptors, so it is not a sizing or geometry problem.
+        //
+        // Vocabulary rows are only a few hundred kilobytes, and a single row
+        // per request is needed, so the reduction is done on the host instead:
+        // one synchronous D2H of <= 4 * vocab bytes per request, followed by a
+        // plain max over floats. This removes the operator from the sampling
+        // path entirely. The index write-back keeps the previous dtype.
+        const auto vocab = batched ? logits->size(1) : logits->numel();
+        const auto elem_bytes =
+            dtype == DataType::kFloat32 ? 4
+            : (dtype == DataType::kFloat16 || dtype == DataType::kBFloat16) ? 2
+                                                                           : 0;
+        INFINILM_ASSERT(elem_bytes != 0 && "greedy sampling supports fp32/fp16/bf16");
+        INFINILM_ASSERT(indices->dtype() == DataType::kInt32 ||
+                        indices->dtype() == DataType::kInt64);
+
+        std::vector<std::byte> row_bytes(vocab * elem_bytes);
+        // `TensorImpl::data()` already accounts for the view offset and
+        // `narrow` folds the row start into it, so the base pointer of a
+        // `[1, 1, vocab]` slice points straight at its row and needs no extra
+        // advance. Only a genuine `[rows, vocab]` operand steps by stride.
+        const auto row_stride = batched && logits->shape().size() >= 2
+                                    ? static_cast<size_t>(logits->strides()[0])
+                                    : static_cast<size_t>(vocab);
+        auto host_values = [&](size_t row) {
+            const auto *base = logits->data()
+                             + static_cast<size_t>(row) * row_stride * elem_bytes;
+            runtime.memcpyD2H(row_bytes.data(), base, row_bytes.size());
+            auto at = [&](size_t i) -> float {
+                if (dtype == DataType::kFloat32) {
+                    return reinterpret_cast<const float *>(row_bytes.data())[i];
+                }
+                const auto raw = reinterpret_cast<const uint16_t *>(row_bytes.data())[i];
+                if (dtype == DataType::kBFloat16) {
+                    return ::_bf16_to_f32(bf16_t{raw});
+                }
+                return ::_f16_to_f32(fp16_t{raw});
+            };
+            return at;
+        };
+
+        const bool as_int64 = indices->dtype() == DataType::kInt64;
+        std::vector<int32_t> picked_int32(as_int64 ? 0 : num_rows);
+        std::vector<int64_t> picked_int64(as_int64 ? num_rows : 0);
+
         for (size_t row = 0; row < num_rows; ++row) {
-            auto row_logits = batched
-                                ? logits->narrow({{0, row, 1}})->view({logits->size(1)})
-                                : logits;
-            auto row_index = flat_indices->narrow({{0, row, 1}})->view({});
-            execution::submit<infini::ops::Argmax>(
-                runtime, execution::RecordingPolicy::AllowHostReplay,
-                infini::ops::Argmax::DefaultConfig(device_type),
-                row_logits, std::optional<int64_t>{}, false, row_index);
+            auto value_at = host_values(row);
+            size_t best = 0;
+            float best_value = value_at(0);
+            // First occurrence wins so ties resolve the same way as the
+            // previous device reduction.
+            for (size_t col = 1; col < vocab; ++col) {
+                const float candidate = value_at(col);
+                if (candidate > best_value) {
+                    best_value = candidate;
+                    best = col;
+                }
+            }
+            if (as_int64) {
+                picked_int64[row] = static_cast<int64_t>(best);
+            } else {
+                picked_int32[row] = static_cast<int32_t>(best);
+            }
         }
+
+        if (as_int64) {
+            runtime.memcpyH2D(indices->data(), picked_int64.data(),
+                              picked_int64.size() * sizeof(int64_t), false);
+        } else {
+            runtime.memcpyH2D(indices->data(), picked_int32.data(),
+                              picked_int32.size() * sizeof(int32_t), false);
+        }
+        runtime.syncStream();
         return;
 
 

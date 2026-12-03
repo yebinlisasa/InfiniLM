@@ -75,6 +75,8 @@ infinilm::runtime::Tensor NoneQuantization::forward(
     const auto current_layout = weight_layout(weight);
 
     // Validate before either contiguous operation can allocate/copy/submit.
+    // Packed layouts (PackedNd / AscendNz) hand dense_projection a weight already
+    // laid out as [IC, OC], so the packed flag has to match the stored layout.
     const auto resolved = output_dtype_.value_or(input ? input->dtype() : infinilm::runtime::DataType::kFloat32);
     infinilm::layers::linear::validate_projection(
         runtime, input, weight, bias_opt, resolved, current_layout != WeightLayout::None);

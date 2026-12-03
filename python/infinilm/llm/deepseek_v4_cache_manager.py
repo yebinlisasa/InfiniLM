@@ -103,3 +103,38 @@ class SlidingWindowBlockManager:
 
     def get_total_usable_blocks(self) -> int:
         return self.manager.get_total_usable_blocks()
+
+    # ------------------------------------------------------------------
+    # Speculative-decoding (MTP) interface.
+    #
+    # SpeculativeCacheOps (infinilm/llm/scheduler.py) drives verification
+    # through the BlockManager API (_validate_truncate_blocks / append_slots
+    # / truncate_blocks_many). SlidingWindowBlockManager wraps a BlockManager
+    # by composition, so those methods are absent and MTP would crash with
+    # AttributeError. Delegate to the wrapped manager: block ids, block_size
+    # and the owner table live there, so the semantics stay identical.
+    # ------------------------------------------------------------------
+    def can_allocate(self, num_required_blocks: int = 1) -> bool:
+        return self.manager.can_allocate(num_required_blocks)
+
+    def allocate(self) -> int | None:
+        # Mirror BlockManager.allocate: returns None only when nothing is free,
+        # never swallows the real allocation failure.
+        if not self.manager.can_allocate(1):
+            return None
+        return self._allocate_block()
+
+    def free(self, block_id: int | None) -> None:
+        if block_id is not None:
+            self._release_block(block_id)
+
+    def _validate_truncate_blocks(self, block_table, keep_num_tokens):
+        return self.manager._validate_truncate_blocks(block_table, keep_num_tokens)
+
+    def append_slots(
+        self, block_table: List[int], start_num_tokens: int, num_slots: int
+    ) -> tuple[List[int], List[int]]:
+        return self.manager.append_slots(block_table, start_num_tokens, num_slots)
+
+    def truncate_blocks_many(self, block_tables, keep_lengths):
+        return self.manager.truncate_blocks_many(block_tables, keep_lengths)

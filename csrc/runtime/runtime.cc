@@ -11,6 +11,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <dlfcn.h>
 #include <exception>
 #include <limits>
 #include <stdexcept>
@@ -378,8 +379,27 @@ void Runtime::memcpyD2H(void *dst, const void *src, size_t size) {
         }
 
         const auto current_stream = stream();
-        INFINILM_CHECK_ERROR(
-            infini::rt::runtime::MemcpyAsync(dst, src, size, infini::rt::runtime::kMemcpyDeviceToHost, current_stream));
+        auto d2h_status = infini::rt::runtime::MemcpyAsync(
+            dst, src, size, infini::rt::runtime::kMemcpyDeviceToHost, current_stream);
+        if (d2h_status != infini::rt::runtime::kSuccess) {
+            // The D2H copy reports the device-side fault (e.g. 507015
+            // ACL_ERROR_RT_AICORE_EXCEPTION); surface the runtime's real
+            // device message instead of only the opaque error code.
+            // aclGetRecentErrMsg lives in libascendcl.so, which
+            // infinilm_runtime intentionally does not link against. Resolve it
+            // lazily via dlsym so diagnostics work when CANN is already loaded
+            // and degrade gracefully otherwise.
+            using AclRecentErrMsgFn = const char *(*)();
+            static auto acl_recent_err_msg = reinterpret_cast<AclRecentErrMsgFn>(
+                dlsym(RTLD_DEFAULT, "aclGetRecentErrMsg"));
+            const char *device_message =
+                acl_recent_err_msg != nullptr ? acl_recent_err_msg() : nullptr;
+            throw std::runtime_error(
+                std::string("memcpyD2H failed with error code ")
+                + std::to_string(static_cast<int>(d2h_status))
+                + "; device message: "
+                + (device_message != nullptr ? device_message : "(none)"));
+        }
         syncStream();
     } catch (...) {
         drainBeforeHostCopyUnwind(); // before deep host buffer destructors

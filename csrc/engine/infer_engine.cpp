@@ -429,6 +429,59 @@ InferEngine::Input::to_model_input(
             total_sequence_lengths, "total_sequence_lengths");
     }
 
+    // Exact compressed-output rows per ratio, computed here from the host
+    // past lengths / input offsets so the value survives the wholesale
+    // `attn_metadata = {...}` reset below. The vendor CompressorMetadata op
+    // emits (-1, padOffset) sentinel slots for incomplete groups; scattering
+    // those with a raw ScatterNdUpdate computes a bogus (negative / huge)
+    // device address and corrupts or faults on GM. Keeping the exact count
+    // lets the model skip the scatter whenever no complete group is crossed.
+    std::optional<size_t> compressed_rows_ratio4;
+    std::optional<size_t> compressed_rows_ratio128;
+    std::optional<size_t> compressed_emitted_ratio4;
+    std::optional<size_t> compressed_emitted_ratio128;
+    if (past_sequence_lengths.has_value() && input_offsets.has_value()) {
+        auto host_past = past_sequence_lengths.value();
+        if (host_past->device().type() != infinilm::runtime::Device::Type::kCpu) {
+            host_past = host_past->to(
+                infinilm::runtime::Device{infinilm::runtime::Device::Type::kCpu});
+        }
+        auto host_offsets = input_offsets.value();
+        if (host_offsets->device().type() != infinilm::runtime::Device::Type::kCpu) {
+            host_offsets = host_offsets->to(
+                infinilm::runtime::Device{infinilm::runtime::Device::Type::kCpu});
+        }
+        if (host_past->dtype() == infinilm::runtime::DataType::kInt32
+            && host_offsets->dtype() == infinilm::runtime::DataType::kInt32
+            && host_past->is_contiguous() && host_offsets->is_contiguous()
+            && host_past->shape().size() == 1
+            && host_offsets->shape().size() == 1
+            && host_offsets->shape()[0] == host_past->shape()[0] + 1) {
+            const auto *pv = reinterpret_cast<const int32_t *>(host_past->data());
+            const auto *ov = reinterpret_cast<const int32_t *>(host_offsets->data());
+            const size_t count = host_past->shape()[0];
+            size_t r4 = 0, r128 = 0, tokens_total = 0;
+            for (size_t i = 0; i < count; ++i) {
+                const auto p = static_cast<size_t>(std::max(pv[i], 0));
+                const auto n = static_cast<size_t>(std::max(ov[i + 1] - ov[i], 0));
+                tokens_total += n;
+                r4 += (p + n) / 4 - p / 4;
+                r128 += (p + n) / 128 - p / 128;
+            }
+            // Vendor Compressor tiling (compressor_tiling.cpp:886) requires
+            //     ropeCos dim0 == min(tokenSize, tokenSize / cmpRatio + B)
+            // with tokenSize = x rows and B = request count. Mirror that formula
+            // verbatim: the completed-group count is NOT interchangeable with
+            // T/r (T=2, r=4 expects 1, the group count yields 2 -> ACL 561002).
+            compressed_emitted_ratio4 = r4;
+            compressed_emitted_ratio128 = r128;
+            r4 = std::min(tokens_total, tokens_total / 4 + count);
+            r128 = std::min(tokens_total, tokens_total / 128 + count);
+            compressed_rows_ratio4 = r4;
+            compressed_rows_ratio128 = r128;
+        }
+    }
+
     infinilm::InfinilmModel::Input input = {
         to_device(input_ids), // @todo: on device in the future
         to_device(position_ids),
@@ -473,7 +526,12 @@ InferEngine::Input::to_model_input(
     attn_metadata.state128_block_tables = input.state128_block_tables;
     attn_metadata.first_past_sequence_length = first_past_sequence_length;
     attn_metadata.first_total_sequence_length = first_total_sequence_length;
+    attn_metadata.compressed_rows_ratio4 = compressed_rows_ratio4;
+    attn_metadata.compressed_rows_ratio128 = compressed_rows_ratio128;
+    attn_metadata.compressed_rows_ratio4_emitted = compressed_emitted_ratio4;
+    attn_metadata.compressed_rows_ratio128_emitted = compressed_emitted_ratio128;
     attn_metadata.logical_kv_upper_bound = logical_kv_upper_bound;
+    attn_metadata.sample_all_positions = input.sample_all_positions;
 
     forward_context.mamba_metadata = {
         input.input_offsets,

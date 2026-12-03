@@ -66,6 +66,18 @@ infinilm::runtime::Tensor v4_broadcast_materialized(infinilm::runtime::Runtime &
 #include <stdexcept>
 
 namespace infinilm::models::deepseek_v4 {
+// Async H2D copies must not read host memory that has already been freed.
+// These call sites fill a small int32 table on the stack; the copy is only
+// enqueued, so the buffer has to outlive the function. Each slot is reused on
+// the same submission thread, and the fill plus the copy are both ordered on
+// that thread's stream, so recycling a slot after the previous copy was
+// enqueued is safe.
+std::vector<std::int32_t> &async_i32_staging(std::size_t slot, std::size_t n) {
+    thread_local std::array<std::vector<std::int32_t>, 8> staging{};
+    auto &buf = staging.at(slot);
+    buf.assign(n, 0);
+    return buf;
+}
 namespace {
 using NoneQuant = infinilm::quantization::NoneQuantization;
 
@@ -501,6 +513,11 @@ rms_norm_dynamic_quant(infinilm::runtime::Runtime &runtime,
     return {packed, scale->view({rows, 1})};
 }
 
+// Sliding-window (band) mask left extent used by the vendor sparse attention
+// ops. vLLM derives it as sliding_window - 1 (see vllm_ascend dsa_v41.py).
+// DSV4-Flash declares sliding_window = 128, i.e. ori_win_left = 127.
+constexpr int64_t kOriWinLeft = 128 - 1;
+
 std::shared_ptr<infinilm::layers::RoPE> make_deepseek_v4_rope(
     infinilm::runtime::Runtime &runtime,
     const std::shared_ptr<infinilm::config::ModelConfig> &config,
@@ -652,6 +669,89 @@ void apply_v4_partial_rope(
         x4, cos, sin, int64_t{1},
         static_cast<int64_t>(head_dim - rotary_dim),
         static_cast<int64_t>(head_dim));
+}
+
+// Drop vendor sentinel slot rows before scattering. The vendor metadata emits
+// [-1, 31] for every over-allocated row. A -1 block id becomes a huge
+// (unsigned) device offset: the AiCore writes outside the cache tensor and the
+// corruption only surfaces later in an unrelated kernel. Drop those rows on
+// the host before scattering; the caller passes the surviving row indices to
+// compact the matching updates tensor.
+struct ValidCompressedSlots {
+    // Compacted {k, 2} int32 slot tensor, null when no row survived.
+    infinilm::runtime::Tensor slots;
+    // Row indices into the original updates tensor, ascending.
+    std::vector<int64_t> source_rows;
+};
+
+ValidCompressedSlots filter_compressed_slots(
+    infinilm::runtime::Runtime &runtime,
+    const infinilm::runtime::Tensor &slots) {
+    ValidCompressedSlots out;
+    if (!slots) {
+        return out;
+    }
+    const auto cpu = infinilm::runtime::Device{
+        infinilm::runtime::Device::Type::kCpu};
+    auto host = slots->device().type() == cpu.type() ? slots : slots->to(runtime, cpu);
+    if (host->dtype() != infinilm::runtime::DataType::kInt32
+        || host->ndim() != 2 || host->size(1) != 2) {
+        throw std::invalid_argument(
+            "DeepseekV4 compressor slots must be {rows, 2} int32");
+    }
+    const size_t count = host->size(0);
+    const auto *src = reinterpret_cast<const int32_t *>(host->data());
+    std::vector<int32_t> kept;
+    kept.reserve(count * 2);
+    out.source_rows.reserve(count);
+    for (size_t r = 0; r < count; ++r) {
+        const int32_t block = src[r * 2];
+        const int32_t offset = src[r * 2 + 1];
+        if (block < 0 || offset < 0) {
+            continue;  // vendor sentinel: this row has no destination.
+        }
+        kept.push_back(block);
+        kept.push_back(offset);
+        out.source_rows.push_back(static_cast<int64_t>(r));
+    }
+    if (out.source_rows.empty()) {
+        return out;  // every row is a sentinel: nothing to scatter.
+    }
+    if (out.source_rows.size() == count) {
+        out.source_rows.clear();  // no compaction needed; reuse the input.
+        out.slots = slots;
+        return out;
+    }
+    out.slots = infinilm::runtime::Tensor::empty(
+        runtime, {out.source_rows.size(), 2}, infinilm::runtime::DataType::kInt32);
+    {
+        auto &staging = async_i32_staging(0, kept.size());
+        std::copy(kept.begin(), kept.end(), staging.begin());
+        runtime.memcpyH2D(out.slots->data(), staging.data(),
+                          staging.size() * sizeof(int32_t), /*async=*/true);
+    }
+    return out;
+}
+
+// Gather the rows of `updates` selected by `source_rows` into a compact
+// tensor. The pinned OpSet does not expose IndexSelect/Gather on device, so
+// rows are copied one by one; the surviving row count is tiny (at most one per
+// compression ratio per request), so this stays off the hot path.
+infinilm::runtime::Tensor gather_compressed_updates(
+    infinilm::runtime::Runtime &runtime,
+    const infinilm::runtime::Tensor &updates,
+    const std::vector<int64_t> &source_rows) {
+    auto shape = updates->shape();
+    shape[0] = source_rows.size();
+    auto out = infinilm::runtime::Tensor::empty(runtime, shape, updates->dtype());
+    for (size_t i = 0; i < source_rows.size(); ++i) {
+        auto dst_row = out->narrow({{0, i, 1}});
+        auto src_row = updates->narrow({{0, source_rows[i], 1}});
+        infinilm::execution::submit<infini::ops::Copy>(
+            runtime, infini::ops::Copy::DefaultConfig(runtime.device().type()),
+            src_row, false, dst_row);
+    }
+    return out;
 }
 
 void update_shared_kv_cache(
@@ -836,7 +936,7 @@ infinilm::runtime::Tensor compressed_sparse_shared_kv_attention(
             : (metadata.ratio128_block_tables
                    ? *metadata.ratio128_block_tables
                    : metadata.block_tables.value());
-    const auto &state_block_table =
+    auto state_block_table =
         compress_ratio == 4
             ? (metadata.state4_block_tables
                    ? *metadata.state4_block_tables
@@ -876,15 +976,23 @@ infinilm::runtime::Tensor compressed_sparse_shared_kv_attention(
             rows = 1;
         }
     }
+    // Hard contract from the vendor tiling (compressor_tiling.cpp:835):
+    //   ropeSin/ropeCos/cmpKvOut dim0 == min(tokenSize, tokenSize/r + B) <= tokenSize
+    // tokenSize is the number of hidden rows fed to the kernel, so `rows` can
+    // never exceed it; exceeding it makes the tiling reject the call (561002).
+    const size_t token_rows = query->size(0);
+    if (rows > token_rows) {
+        rows = token_rows == 0 ? 1 : token_rows;
+    }
     // The vendor metadata emits [-1,31] sentinel slots for every
     // over-allocated row. Exact sizing eliminates all sentinels; when the
     // exact count is zero there are no complete groups so skip the scatter.
     // The compressor still runs with 1 row to maintain streaming state.
     const bool skip_compressed_scatter =
         exact_rows.has_value() && exact_rows.value() == 0;
-    if (!rope || !rope->interleaved_cos_cache()
-        || !rope->interleaved_sin_cache()) {
-        throw std::invalid_argument("DeepseekV4 compressor requires interleaved RoPE caches");
+    if (!rope || !rope->compressor_cos_cache()
+        || !rope->compressor_sin_cache()) {
+        throw std::invalid_argument("DeepseekV4 compressor requires fp32 interleaved RoPE caches");
     }
     auto &compressor_states =
         forward_context.deepseek_v4_compressor_metadata;
@@ -904,25 +1012,40 @@ infinilm::runtime::Tensor compressed_sparse_shared_kv_attention(
         && compressor_state->slots
         && compressor_state->slots->shape()
                == infinilm::runtime::Shape{rows, 2};
-    if (compressor_inserted || !compressor_shape_valid) {
+    if (compressor_inserted || !compressor_shape_valid
+        || compressor_state->force_refresh) {
+        // The vendor Compressor kernel declares ropeSin/ropeCos as DT_FLOAT
+        // only (DTYPE_SUPPORT_MAP in compressor_tiling.h). CompressorMetadata
+        // requires its rope and compress outputs to share one dtype, so both
+        // the source tables and these buffers are fp32.
         compressor_state->cos = infinilm::runtime::Tensor::empty(
-            runtime, {rows, 1, 1, rope->rotary_dim()}, rope->dtype());
+            runtime, {rows, 1, 1, rope->rotary_dim()},
+            infinilm::runtime::DataType::kFloat32);
         compressor_state->sin = infinilm::runtime::Tensor::empty(
-            runtime, compressor_state->cos->shape(), rope->dtype());
+            runtime, compressor_state->cos->shape(),
+            infinilm::runtime::DataType::kFloat32);
         compressor_state->slots = infinilm::runtime::Tensor::empty(
             runtime, {rows, 2}, infinilm::runtime::DataType::kInt32);
+        // The freshly allocated buffers hold uninitialised device memory.
+        // Compressor reads slots/sin unconditionally, so the metadata kernel
+        // must run again to fill them for the new row count. Without this
+        // reset, prefill (rows=3) would mark ready once and decode (rows=1)
+        // would reuse stale/garbage metadata, making the vendor kernel
+        // compute an invalid state-cache address (ACL 507015 / MTE).
+        compressor_state->ready = false;
     }
+    compressor_state->force_refresh = false;
     const auto &compress_cos = compressor_state->cos;
     const auto &compress_sin = compressor_state->sin;
-    const auto &compress_slots = compressor_state->slots;
-    if (!skip_compressed_scatter && !compressor_state->ready) {
-    infinilm::execution::submit<infini::ops::CompressorMetadata>(
-        runtime, infini::ops::CompressorMetadata::DefaultConfig(runtime.device().type()),
-        compress_cos, compress_sin, compress_slots,
-        rope->interleaved_cos_cache(), rope->interleaved_sin_cache(),
-        *metadata.input_offsets, *metadata.past_sequence_lengths,
-        compressed_block_table, static_cast<int64_t>(block_size), int64_t{2},
-        static_cast<int64_t>(compress_ratio), static_cast<int64_t>(requests));
+    auto compress_slots = compressor_state->slots;
+    {
+        infinilm::execution::submit<infini::ops::CompressorMetadata>(
+            runtime, infini::ops::CompressorMetadata::DefaultConfig(runtime.device().type()),
+            compress_cos, compress_sin, compress_slots,
+            rope->compressor_cos_cache(), rope->compressor_sin_cache(),
+            *metadata.input_offsets, *metadata.past_sequence_lengths,
+            compressed_block_table, static_cast<int64_t>(block_size), int64_t{2},
+            static_cast<int64_t>(compress_ratio), static_cast<int64_t>(requests));
         compressor_state->ready = true;
     }
 
@@ -936,27 +1059,45 @@ infinilm::runtime::Tensor compressed_sparse_shared_kv_attention(
     auto flat_hidden = hidden_states->view(
         {hidden_states->numel() / hidden_states->shape().back(),
          hidden_states->shape().back()});
-    if (!skip_compressed_scatter)
     infinilm::execution::submit<infini::ops::Compressor>(
         runtime, infini::ops::Compressor::DefaultConfig(runtime.device().type()),
         compressed_kv, state_cache, flat_hidden, compressor_wkv,
         compressor_wgate, compressor_ape, compressor_norm,
-        compress_sin->view({rows, rope->rotary_dim()}),
-        compress_cos->view({rows, rope->rotary_dim()}),
+        compress_sin->contiguous(runtime)->view({compress_sin->numel() / rope->rotary_dim(),
+                                                 rope->rotary_dim()})
+            ->narrow({{0, 0, rows}}),
+        compress_cos->contiguous(runtime)->view({compress_cos->numel() / rope->rotary_dim(),
+                                                 rope->rotary_dim()})
+            ->narrow({{0, 0, rows}}),
         state_block_table, *metadata.input_offsets,
         *metadata.past_sequence_lengths,
         static_cast<int64_t>(rope->rotary_dim()),
         static_cast<int64_t>(compress_ratio), static_cast<int64_t>(coff),
         1e-6, int64_t{2}, int64_t{1});
-    if (!skip_compressed_scatter)
-    infinilm::execution::submit<infini::ops::ScatterNdUpdateV2>(
-        runtime, infini::ops::ScatterNdUpdateV2::DefaultConfig(runtime.device().type()),
-        cmp_kv, compress_slots, compressed_kv);
+    // Drop vendor sentinel rows (-1 block id) before scattering: a raw
+    // ScatterNdUpdateV2 would translate them into out-of-cache device writes.
+    auto cmp_slot_filter = skip_compressed_scatter
+                               ? ValidCompressedSlots{}
+                               : filter_compressed_slots(runtime, compress_slots);
+    if (!skip_compressed_scatter && cmp_slot_filter.slots)
+    {
+        auto cmp_updates = cmp_slot_filter.source_rows.empty()
+                               ? compressed_kv
+                               : gather_compressed_updates(
+                                     runtime, compressed_kv, cmp_slot_filter.source_rows);
+        infinilm::execution::submit<infini::ops::ScatterNdUpdateV2>(
+            runtime, infini::ops::ScatterNdUpdateV2::DefaultConfig(runtime.device().type()),
+            cmp_kv, cmp_slot_filter.slots, cmp_updates);
+    }
 
     auto empty_i32 = infinilm::runtime::Tensor::empty(
         runtime, {0}, infinilm::runtime::DataType::kInt32);
     auto empty_f32 = infinilm::runtime::Tensor::empty(
         runtime, {0}, infinilm::runtime::DataType::kFloat32);
+    // QLI v2 OpDef declares sparse_values as BF16; a dummy tensor is still
+    // dtype-validated even when return_values is false.
+    auto empty_bf16 = infinilm::runtime::Tensor::empty(
+        runtime, {0}, infinilm::runtime::DataType::kBFloat16);
     auto query_lengths = metadata.input_offsets.value()
         ->narrow({{0, 1, requests}})->contiguous(runtime);
     const bool packed_decode = requests > 1 && query->size(0) == requests;
@@ -973,6 +1114,74 @@ infinilm::runtime::Tensor compressed_sparse_shared_kv_attention(
         ? metadata.max_sequence_length : table_capacity;
     infinilm::runtime::Tensor compressed_sparse_indices = empty_i32;
     if (compress_ratio == 4) {
+        // QLI v2 (TND x PA_BBND) contract, matching vLLM
+        // dsa_v1.py::_build_qli_metadata: cu_seqlens_q is the cumulative
+        // query offset array, seqused_k is the *compressed* K length
+        // (len / 4) and cmp_residual_k is (len % 4). The vendor tiling also
+        // requires size(cu_seqlens_q) == size(seqused_k) + 1.
+        auto qli_seqused_k = infinilm::runtime::Tensor::empty(
+            runtime, {requests}, infinilm::runtime::DataType::kInt32);
+        auto qli_cmp_residual_k = infinilm::runtime::Tensor::empty(
+            runtime, {requests}, infinilm::runtime::DataType::kInt32);
+        {
+            auto total_cpu = metadata.total_sequence_lengths.value()->to(
+                runtime, infinilm::runtime::Device{
+                             infinilm::runtime::Device::Type::kCpu});
+            const auto *total = reinterpret_cast<const int32_t *>(
+                total_cpu->data());
+            auto &seqused_k_vec = async_i32_staging(1, requests);
+            auto &residual_vec = async_i32_staging(2, requests);
+            for (size_t r = 0; r < requests; ++r) {
+                const int32_t len = total[r];
+                seqused_k_vec[r] = len / 4;
+                residual_vec[r] = len - (len / 4) * 4;
+            }
+            runtime.memcpyH2D(qli_seqused_k->data(), seqused_k_vec.data(),
+                              requests * sizeof(int32_t), /*async=*/true);
+            runtime.memcpyH2D(qli_cmp_residual_k->data(), residual_vec.data(),
+                              requests * sizeof(int32_t), /*async=*/true);
+        }
+        // QLI v2 consumes cu_seqlens_q as a TND *cumulative* table and reads
+        // element [batchSize] (kernel arch22 DealActSeqLenIsZero). input_offsets
+        // / cu_seqlens are per-request *start rows* whose last entry is the row
+        // count, so a 2-token decode over 1 request yields [0, 2]: element [1]
+        // (=2) is then misread as the sequence end, actS1Size becomes
+        // 2 - 2 = 0, and the all-zero-length branch walks CleanInvalidOutput
+        // using an unsigned s1Start that ran to 0xFFFFFFFF, so the AIV MTE3
+        // writes an illegal GM address (EZ9999 aivector error).
+        // Rebuild the table as [0, len_0, len_0+len_1, ...] with exactly
+        // requests + 1 entries, which is the contract documented above
+        // (size(cu_seqlens_q) == size(seqused_k) + 1).
+        const size_t qli_len_entries = requests + 1;
+        infinilm::runtime::Tensor qli_cu_seqlens_q_tensor;
+        {
+            auto starts_cpu = metadata.input_offsets.value()->to(
+                runtime, infinilm::runtime::Device{
+                             infinilm::runtime::Device::Type::kCpu});
+            const auto *starts = reinterpret_cast<const int32_t *>(
+                starts_cpu->data());
+            const size_t starts_numel = metadata.input_offsets.value()->numel();
+            if (starts_numel < qli_len_entries) {
+                throw std::invalid_argument(
+                    "DeepseekV4 QLI requires input_offsets to cover every request");
+            }
+            auto &cum = async_i32_staging(3, qli_len_entries);
+            for (size_t r = 0; r < requests; ++r) {
+                const int32_t row_start = starts[r];
+                const int32_t row_end = starts[r + 1];
+                if (row_start < 0 || row_end < row_start) {
+                    throw std::invalid_argument(
+                        "DeepseekV4 QLI input_offsets are not monotonic");
+                }
+                cum[r + 1] = cum[r] + (row_end - row_start);
+            }
+            qli_cu_seqlens_q_tensor = infinilm::runtime::Tensor::empty(
+                runtime, {qli_len_entries}, infinilm::runtime::DataType::kInt32);
+            runtime.memcpyH2D(qli_cu_seqlens_q_tensor->data(), cum.data(),
+                              qli_len_entries * sizeof(int32_t), /*async=*/true);
+        }
+        const auto &qli_cu_seqlens_q = qli_cu_seqlens_q_tensor;
+
         auto &indexer_state_cache = forward_context.kv_cache_vec.at(
             cache_index(layer_idx, CacheSlot::IndexerState));
         auto &indexer_key_cache = forward_context.kv_cache_vec.at(
@@ -1002,8 +1211,12 @@ infinilm::runtime::Tensor compressed_sparse_shared_kv_attention(
             runtime, infini::ops::Compressor::DefaultConfig(runtime.device().type()),
             indexer_kv, indexer_state_cache, flat_hidden, indexer_wkv,
             indexer_wgate, indexer_ape, indexer_norm,
-            compress_sin->view({rows, rope->rotary_dim()}),
-            compress_cos->view({rows, rope->rotary_dim()}),
+            compress_sin->contiguous(runtime)->view({compress_sin->numel() / rope->rotary_dim(),
+                                                     rope->rotary_dim()})
+                ->narrow({{0, 0, rows}}),
+            compress_cos->contiguous(runtime)->view({compress_cos->numel() / rope->rotary_dim(),
+                                                     rope->rotary_dim()})
+                ->narrow({{0, 0, rows}}),
             state_block_table, *metadata.input_offsets,
             *metadata.past_sequence_lengths,
             static_cast<int64_t>(rope->rotary_dim()),
@@ -1042,14 +1255,27 @@ infinilm::runtime::Tensor compressed_sparse_shared_kv_attention(
         infinilm::execution::submit<infini::ops::Cast>(
             runtime, infini::ops::Cast::DefaultConfig(runtime.device().type()),
             indexer_key_scale_f32, indexer_key_scale_f16);
-        if (!skip_compressed_scatter)
-        infinilm::execution::submit<infini::ops::ScatterNdUpdateV2>(
-            runtime, infini::ops::ScatterNdUpdateV2::DefaultConfig(runtime.device().type()),
-            indexer_key_cache, compress_slots, indexer_key_i8);
-        if (!skip_compressed_scatter)
-        infinilm::execution::submit<infini::ops::ScatterNdUpdateV2>(
-            runtime, infini::ops::ScatterNdUpdateV2::DefaultConfig(runtime.device().type()),
-            indexer_scale_cache, compress_slots, indexer_key_scale_f16);
+        if (!skip_compressed_scatter && cmp_slot_filter.slots)
+        {
+            auto key_updates = cmp_slot_filter.source_rows.empty()
+                                   ? indexer_key_i8
+                                   : gather_compressed_updates(
+                                         runtime, indexer_key_i8,
+                                         cmp_slot_filter.source_rows);
+            auto scale_updates = cmp_slot_filter.source_rows.empty()
+                                     ? indexer_key_scale_f16
+                                     : gather_compressed_updates(
+                                           runtime, indexer_key_scale_f16,
+                                           cmp_slot_filter.source_rows);
+            auto &key_cache_2d = indexer_key_cache;
+            auto &scale_cache_2d = indexer_scale_cache;
+            infinilm::execution::submit<infini::ops::ScatterNdUpdateV2>(
+                runtime, infini::ops::ScatterNdUpdateV2::DefaultConfig(runtime.device().type()),
+                key_cache_2d, cmp_slot_filter.slots, key_updates);
+            infinilm::execution::submit<infini::ops::ScatterNdUpdateV2>(
+                runtime, infini::ops::ScatterNdUpdateV2::DefaultConfig(runtime.device().type()),
+                scale_cache_2d, cmp_slot_filter.slots, scale_updates);
+        }
 
         auto indexer_weights_f16 = infinilm::runtime::Tensor::empty(
             runtime, indexer_weights->shape(), infinilm::runtime::DataType::kFloat16);
@@ -1148,11 +1374,11 @@ infinilm::runtime::Tensor compressed_sparse_shared_kv_attention(
                 qli_metadata, query_lengths,
                 *metadata.total_sequence_lengths,
                 static_cast<int64_t>(indexer_heads), int64_t{1},
-                static_cast<int64_t>(indexer_head_dim), int64_t{0}, int64_t{0},
+                static_cast<int64_t>(indexer_head_dim), int64_t{2}, int64_t{2},
                 static_cast<int64_t>(requests),
                 static_cast<int64_t>(packed_decode ? 1 : max_query),
                 static_cast<int64_t>(max_kv), std::string{"TND"},
-                std::string{"PA_BSND"}, static_cast<int64_t>(index_topk),
+                std::string{"PA_BBND"}, static_cast<int64_t>(index_topk),
                 int64_t{3}, std::numeric_limits<int64_t>::max(),
                 std::numeric_limits<int64_t>::max(), int64_t{4});
         }
@@ -1162,14 +1388,15 @@ infinilm::runtime::Tensor compressed_sparse_shared_kv_attention(
         infinilm::execution::submit<infini::ops::VllmQuantLightningIndexer>(
             runtime,
             infini::ops::VllmQuantLightningIndexer::DefaultConfig(runtime.device().type()),
-            compressed_sparse_indices, empty_f32,
+            compressed_sparse_indices, empty_bf16,
             indexer_query_i8_flat->view(
                 {query->size(0), indexer_heads, indexer_head_dim}),
             indexer_key_cache, indexer_weights_f16,
             indexer_query_scale_f16->view({query->size(0), indexer_heads}),
-            indexer_scale_cache, query_lengths, *metadata.total_sequence_lengths,
-            compressed_block_table, qli_metadata, int64_t{0}, int64_t{0},
-            std::string{"TND"}, std::string{"PA_BSND"},
+            indexer_scale_cache, qli_cmp_residual_k, qli_cu_seqlens_q,
+            qli_seqused_k, compressed_block_table, qli_metadata, int64_t{2},
+            int64_t{2},
+            std::string{"TND"}, std::string{"PA_BBND"},
             static_cast<int64_t>(index_topk), int64_t{3},
             std::numeric_limits<int64_t>::max(),
             std::numeric_limits<int64_t>::max(), int64_t{4}, false);
@@ -1196,7 +1423,7 @@ infinilm::runtime::Tensor compressed_sparse_shared_kv_attention(
         static_cast<int64_t>(max_query), static_cast<int64_t>(max_kv),
         int64_t{0}, compress_ratio == 4 ? static_cast<int64_t>(index_topk) : int64_t{0},
         static_cast<int64_t>(compress_ratio), int64_t{4}, int64_t{3},
-        int64_t{127}, int64_t{0}, std::string{"TND"},
+        kOriWinLeft, int64_t{0}, std::string{"TND"},
         std::string{"PA_ND"}, true, true);
         sas_state->ready = true;
     }
@@ -1213,7 +1440,7 @@ infinilm::runtime::Tensor compressed_sparse_shared_kv_attention(
         sas_metadata, 1.0 / std::sqrt(static_cast<double>(head_dim)),
         static_cast<int64_t>(compress_ratio), int64_t{4}, int64_t{3},
         static_cast<int64_t>(ori_kv->stride(0)),
-        static_cast<int64_t>(cmp_kv->stride(0)), int64_t{127}, int64_t{0},
+        static_cast<int64_t>(cmp_kv->stride(0)), kOriWinLeft, int64_t{0},
         std::string{"TND"}, std::string{"PA_ND"}, false);
     INFINILM_TRACE_OP(MultiheadAttentionVarlen, output);
     return output;

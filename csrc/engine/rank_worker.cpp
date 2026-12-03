@@ -887,15 +887,36 @@ void RankWorker::thread_loop() {
                                 const auto *pv = reinterpret_cast<const int32_t*>(past->data());
                                 const auto *ov = reinterpret_cast<const int32_t*>(offs->data());
                                 const auto count = past->numel();
-                                size_t r4 = 0, r128 = 0;
+                                size_t r4 = 0, r128 = 0, tokens_total = 0;
                                 for (size_t i = 0; i < count; ++i) {
                                     const auto p = static_cast<size_t>(std::max(pv[i], 0));
                                     const auto n = static_cast<size_t>(std::max(ov[i + 1] - ov[i], 0));
+                                    tokens_total += n;
+                                    // Per-request contribution of COMPLETED groups only.
+                                    // The vendor tiling additionally reserves one row per
+                                    // request for the in-flight partial group, added at
+                                    // the total level below.
                                     r4 += (p + n) / 4 - p / 4;
                                     r128 += (p + n) / 128 - p / 128;
                                 }
-                                forward_context_.attn_metadata.compressed_rows_ratio4 = r4;
-                                forward_context_.attn_metadata.compressed_rows_ratio128 = r128;
+                                // `emitted` keeps the un-widened completed-group count:
+                                // it is 0 whenever no group closes in this forward, and
+                                // that is what gates the scatter (see the model-side
+                                // skip_compressed_scatter).
+                                forward_context_.attn_metadata.compressed_rows_ratio4_emitted = r4;
+                                forward_context_.attn_metadata.compressed_rows_ratio128_emitted = r128;
+                                // ropeSin/ropeCos dim0 must match the vendor tiling
+                                // expectation EXACTLY (compressor_tiling.cpp:886):
+                                //     min(tokenSize, tokenSize / cmpRatio + batchSize)
+                                // where tokenSize = x rows and `batchSize` = COUNT.
+                                // It is NOT the completed-group count + 1: with T=2 and
+                                // r=4 the tiling expects min(2, 0+1) = 1 even though one
+                                // group may have closed. Using the group count breaks
+                                // the contract and the call fails with ACL 561002.
+                                forward_context_.attn_metadata.compressed_rows_ratio4 =
+                                    std::min(tokens_total, tokens_total / 4 + count);
+                                forward_context_.attn_metadata.compressed_rows_ratio128 =
+                                    std::min(tokens_total, tokens_total / 128 + count);
                             }
                             const char *eager_reason = !enable_graph_compiling_        ? "graphs_disabled"
                                                      : rank_info_.pp_size != 1         ? "pipeline_graph_not_supported"
@@ -1055,10 +1076,47 @@ void RankWorker::thread_loop() {
 
                                 const bool sample_all_positions = local_args.sample_all_positions;
                                 const size_t logits_positions = batch_size * total_len;
-                                const bool logits_are_last_token_only = !sample_all_positions && logits_positions == n_req;
-                                const size_t n_out = sample_all_positions ? static_cast<size_t>(input_offsets[n_req]) : n_req;
+                                // Two callers share this path and they need different
+                                // output counts:
+                                //   * speculative prefill only consumes the token that
+                                //     ends each request, so one row per request is
+                                //     enough and the rest of the prompt positions are
+                                //     skipped;
+                                //   * MTP verification feeds every draft position and
+                                //     compares the results one by one, so it builds the
+                                //     batch with `sample_all_positions=true` and needs
+                                //     one token per fed position.
+                                // Honour the caller's request instead of forcing the
+                                // "last token only" contract on both.
+                                // Never read `input_offsets` storage here: the tensor
+                                // lives on the device and its contents are not
+                                // synchronised for host inspection. The logits buffer
+                                // already encodes the geometry: its middle axis holds
+                                // every fed position (`[1, positions, vocab]`), so the
+                                // requested position count is that axis length.
+                                const size_t n_out = sample_all_positions
+                                                       ? static_cast<size_t>(total_len)
+                                                       : n_req;
+                                // The sampler can consume the packed buffer when it
+                                // holds exactly one row per request (prefill: last
+                                // token only) or one row per fed position (verify).
+                                const bool logits_match_n_out = logits_positions == n_out;
                                 auto output_ids{infinilm::runtime::Tensor::empty(*runtime_, {n_out}, infinilm::runtime::DataType::kInt64)};
 
+                                // Device row index of the sampled position per request.
+                                // Decode steps feed exactly one token per request, so the row
+                                // equals the request slot; a prefill step feeds a whole prompt
+                                // and the interesting position is its last token.
+                                // Row `i` of the packed logits buffer feeds output
+                                // slot `i` in both modes: prefill stores one row per
+                                // request (its last token) and verification stores one
+                                // row per fed draft position, in prompt order. The
+                                // mapping is therefore the identity, and it stays valid
+                                // without touching device-side offset storage.
+                                std::vector<size_t> sample_rows(n_out);
+                                for (size_t i = 0; i < n_out; ++i) {
+                                    sample_rows[i] = i;
+                                }
                                 const bool parameter_greedy = local_args.sampling_rows.has_value()
                                                                 ? std::all_of(local_args.sampling_rows->begin(),
                                                                               local_args.sampling_rows->end(),
@@ -1070,9 +1128,9 @@ void RankWorker::thread_loop() {
                                                                 : top_p == 0.0f || top_k == 1 || temperature == 0.0f;
                                 const bool batch_greedy = parameter_greedy
                                                        && n_out > 0
-                                                       && logits_positions == n_out
+                                                       && logits_positions >= n_out
                                                        && logits->is_contiguous()
-                                                       && (sample_all_positions || logits_are_last_token_only);
+                                                       && logits_match_n_out;
                                 if (batch_greedy) {
                                     float random_val = 0.0f;
                                     if (!local_args.random_values.has_value()) {
@@ -1080,21 +1138,54 @@ void RankWorker::thread_loop() {
                                             random_val = std::uniform_real_distribution<float>(0, 1)(rng_);
                                         }
                                     }
-                                    sample_request_token(
-                                        *runtime_,
-                                        output_ids,
-                                        logits->view({logits_positions, vocab_size}),
-                                        random_val,
-                                        1.0f,
-                                        1,
-                                        1.0f);
+                                    // Never `view()` a 3-D logits buffer here. The
+                                    // reshape path in `TensorImpl::view` assumes the
+                                    // merged dimension list is non-empty and mismatched
+                                    // strides abort inside the reshape loop. Reducing
+                                    // one row at a time keeps every Argmax operand a
+                                    // rank-1 vocabulary vector, which is the only form
+                                    // the Ascend provider has always accepted.
+                                    const size_t _rows = n_out;
+                                    const size_t _vocab = vocab_size;
+                                    for (size_t _i = 0; _i < _rows; ++_i) {
+                                        const size_t _r = sample_rows[_i];
+                                        // `narrow` keeps every source dimension in the
+                                        // result (a len-1 slice stays a size-1 axis), so
+                                        // slicing a `[1, rows, vocab]` logits buffer
+                                        // yields `[1, 1, vocab]` with the original
+                                        // 3-D strides. Reshaping that to `[vocab]` routes
+                                        // through `TensorImpl::view`, whose dimension
+                                        // merge loop reads `merged_strides[0]` for a
+                                        // non-compact source layout and faults. Moving
+                                        // the offset with `narrow` and then pinning an
+                                        // explicit `{vocab}`/`{1}` geometry keeps the
+                                        // `narrow` only shortens axes, so slicing a
+                                        // `[1, positions, vocab]` buffer yields a
+                                        // `[1, 1, vocab]` slice carrying the original
+                                        // 3-D strides. Flatten the leading singleton axis
+                                        // to a 2-D `[1, vocab]` view: `as_strided` keeps
+                                        // the `narrow`-derived offset and passes the
+                                        // leading strides through unchanged, whereas
+                                        // `TensorImpl::view`'s merge loop is unsafe here.
+                                        auto _row = logits->narrow({{1, _r, 1}})
+                                                        ->as_strided({1, _vocab}, {_vocab, 1});
+                                        auto _slot = output_ids->narrow({{0, _i, 1}});
+                                        sample_request_token(
+                                            *runtime_,
+                                            _slot,
+                                            _row,
+                                            random_val,
+                                            1.0f,
+                                            1,
+                                            1.0f);
+                                    }
                                 } else {
                                     for (size_t i{0}; i < n_out; ++i) {
-                                        size_t score_idx = i;
-                                        if (!sample_all_positions && !logits_are_last_token_only) {
-                                            score_idx = static_cast<size_t>(input_offsets[i + 1] - 1);
-                                        }
-                                        auto score{logits->view({logits_positions, vocab_size})->narrow({{0, score_idx, 1}})->view({vocab_size})};
+                                        const size_t score_idx = sample_rows[i];
+                                        // Same as the greedy path: flatten the
+                                        // `[1, 1, vocab]` slice to `[1, vocab]`.
+                                        auto score{logits->narrow({{1, score_idx, 1}})
+                                                       ->as_strided({1, vocab_size}, {vocab_size, 1})};
                                         auto out{output_ids->narrow({{0, i, 1}})->view({})};
                                         float random_val = local_args.random_values.has_value()
                                                              ? local_args.random_values.value()[i]

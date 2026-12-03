@@ -37,7 +37,7 @@ private:
     std::shared_ptr<infinilm::layers::linear::ColumnParallelLinear> wq_b_;
     std::shared_ptr<infinilm::layers::linear::ReplicatedLinear> wkv_;
     std::shared_ptr<infinilm::layers::RMSNorm> kv_norm_;
-    std::shared_ptr<infinilm::layers::linear::ColumnParallelLinear> wo_a_;
+    std::shared_ptr<infinilm::layers::linear::BaseLinear> wo_a_;
     std::shared_ptr<infinilm::layers::linear::RowParallelLinear> wo_b_;
     infinilm::weights::Weight compressor_ape_;
     infinilm::weights::Weight compressor_wkv_;
@@ -57,6 +57,12 @@ private:
     size_t head_dim_{0};
     size_t o_groups_{0};
     size_t o_lora_{0};
+    // TP geometry of the attention head split. wo_a_ consumes the full
+    // [rows, heads * head_dim] activation, so when tp_size_ > local_heads_ the
+    // local head slice has to be gathered into its head position before the GEMM.
+    size_t tp_rank_{0};
+    size_t tp_size_{1};
+    infinicclComm_t tp_comm_{nullptr};
     infinilm::backends::AttentionBackend attention_backend_;
     infinilm::weights::Weight attn_sink_;
     size_t compress_ratio_{0};

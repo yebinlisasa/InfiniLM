@@ -117,6 +117,8 @@ void RoPE::initialize_cache(Runtime &runtime) {
     Tensor interleaved_sin_cache_next;
     Tensor interleaved_inverse_sin_cache_next;
     Tensor interleaved_cos_cache_next;
+    Tensor compressor_sin_cache_next;
+    Tensor compressor_cos_cache_next;
     if (materialize_interleaved_cache_) {
         if (mrope_section_ || algo_ != Algo::GPT_J) {
             throw std::invalid_argument(
@@ -128,6 +130,12 @@ void RoPE::initialize_cache(Runtime &runtime) {
             runtime, {max_seq_len_, rotary_dim_}, dtype_);
         interleaved_cos_cache_next = Tensor::empty_parameter(
             runtime, {max_seq_len_, rotary_dim_}, dtype_);
+        // FP32 mirrors for the vendor Compressor kernel (ropeSin/ropeCos
+        // are DT_FLOAT-only there).
+        compressor_sin_cache_next = Tensor::empty_parameter(
+            runtime, {max_seq_len_, rotary_dim_}, DataType::kFloat32);
+        compressor_cos_cache_next = Tensor::empty_parameter(
+            runtime, {max_seq_len_, rotary_dim_}, DataType::kFloat32);
     }
 
     if ((device_.type() == Device::Type::kNvidia
@@ -210,6 +218,34 @@ void RoPE::initialize_cache(Runtime &runtime) {
             upload_cache(runtime, interleaved_sin_cache_next, sin_cpu);
             upload_cache(runtime, interleaved_inverse_sin_cache_next, inverse_sin_cpu);
             upload_cache(runtime, interleaved_cos_cache_next, cos_cpu);
+            if (compressor_sin_cache_next) {
+                // Reuse the interleaved layout already computed above, but
+                // reinterpret it as FP32 for the Compressor.
+                std::vector<float> csin(max_seq_len_ * rotary_dim_);
+                std::vector<float> ccos(max_seq_len_ * rotary_dim_);
+                for (size_t pos = 0; pos < max_seq_len_; ++pos) {
+                    for (size_t dim = 0; dim < cache_dim; ++dim) {
+                        const auto source = pos * cache_dim + dim;
+                        const auto target = pos * rotary_dim_ + 2 * dim;
+                        const float sv = ::utils::cast<float>(
+                            sin_values[source]);
+                        const float cv = ::utils::cast<float>(
+                            cos_values[source]);
+                        csin[target] = sv;
+                        csin[target + 1] = sv;
+                        ccos[target] = cv;
+                        ccos[target + 1] = cv;
+                    }
+                }
+                auto csin_cpu = Tensor::from_blob(
+                    csin.data(), {max_seq_len_, rotary_dim_},
+                    DataType::kFloat32, cpu_device);
+                auto ccos_cpu = Tensor::from_blob(
+                    ccos.data(), {max_seq_len_, rotary_dim_},
+                    DataType::kFloat32, cpu_device);
+                upload_cache(runtime, compressor_sin_cache_next, csin_cpu);
+                upload_cache(runtime, compressor_cos_cache_next, ccos_cpu);
+            }
         }
         if (cos_sin_cache_next) {
             auto combined = combine_cos_sin_cache(cos_values, sin_values, max_seq_len_, cache_dim);
@@ -278,6 +314,8 @@ void RoPE::initialize_cache(Runtime &runtime) {
     interleaved_sin_cache_ = interleaved_sin_cache_next;
     interleaved_inverse_sin_cache_ = interleaved_inverse_sin_cache_next;
     interleaved_cos_cache_ = interleaved_cos_cache_next;
+    compressor_sin_cache_ = compressor_sin_cache_next;
+    compressor_cos_cache_ = compressor_cos_cache_next;
 }
 
 Tensor RoPE::forward(Runtime &runtime, const Tensor &x, const Tensor &pos, bool in_place) const {

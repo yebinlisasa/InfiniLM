@@ -297,6 +297,29 @@ class SpeculativeRunner:
                 + [-1] * (max_block_table_len - len(candidate["block_table"]))
             )
 
+        # DeepSeek V4 heterogeneous caches: forward the per-ratio tables
+        # explicitly (the model falls back to block_tables otherwise) and give
+        # them one zero column of headroom, because the Compressor indexes the
+        # state table with the ABSOLUTE position past / blockSize and a step
+        # starting exactly on a block boundary needs one column past
+        # past / blockSize (compressor_block_vec_full_load.h:681-683).
+        v4_fields = {
+            "ratio4_block_tables": "ratio4_block_table",
+            "ratio128_block_tables": "ratio128_block_table",
+            "state4_block_tables": "state4_block_table",
+            "state128_block_tables": "state128_block_table",
+        }
+        has_v4 = all(hasattr(c["req"], f) for c in candidates for f in v4_fields.values())
+        v4_payload = {}
+        if has_v4:
+            for field_name, attr in v4_fields.items():
+                cols = [list(getattr(c["req"], attr)) for c in candidates]
+                width = max((len(x) for x in cols), default=0) + 1
+                v4_payload[field_name] = infinicore.from_list(
+                    [x + [0] * (width - len(x)) for x in cols],
+                    dtype=infinicore.int32,
+                )
+
         return {
             "input_ids": infinicore.from_list([tokens], dtype=infinicore.int64),
             "position_ids": infinicore.from_list(position_ids, dtype=infinicore.int64),
@@ -312,4 +335,5 @@ class SpeculativeRunner:
             "top_k": 1,
             "top_p": 1.0,
             "sample_all_positions": sample_all_positions,
+            **v4_payload,
         }
