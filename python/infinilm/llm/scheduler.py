@@ -1213,26 +1213,55 @@ class Scheduler:
         num_new_tokens: int,
         num_computed_tokens: int,
     ):
+        """Allocate one scheduled chunk across the five DeepSeek V4 tables.
+
+        The sliding-window KV table goes through its native ``allocate_slots``:
+        its block size equals the engine block size, so a chunk start is always
+        one of its block boundaries and its slot mapping is what the runner
+        writes KV through.
+
+        The four compressor tables are addressable only by
+        ``seqIdx / blockSize`` inside the vendor kernel -- they are never
+        written through a slot mapping -- and ``_widen_*`` keeps each of them a
+        block past the committed token count.  For a chunk that is already
+        covered by the blocks they hold, the only correct action is to keep the
+        table as is; calling ``allocate_slots`` there is what raised
+        "num_computed_tokens cannot precede the cached block boundary" (the
+        chunk start sits inside a coarser table's last block) or, worse,
+        re-derived a truncated prefix and leaked the held blocks.  When the
+        chunk does reach past them, grow just the missing blocks.
+        """
         allocations = []
         for manager, field_name in self._deepseek_v4_cache_groups():
-            allocation = manager.allocate_slots(
-                num_new_tokens,
-                num_computed_tokens=num_computed_tokens,
-                cached_block_table=getattr(request, field_name),
-            )
-            if allocation is None:
-                return None
-            allocations.append((field_name, allocation))
+            cached = getattr(request, field_name)
+            if field_name == "block_table":
+                allocation = manager.allocate_slots(
+                    num_new_tokens,
+                    num_computed_tokens=num_computed_tokens,
+                    cached_block_table=cached,
+                )
+                if allocation is None:
+                    return None
+                allocations.append((field_name, allocation))
+                continue
+
+            table = list(cached or [])
+            total_tokens = num_computed_tokens + num_new_tokens
+            required = (total_tokens + manager.block_size - 1) // manager.block_size
+            if len(table) < required:
+                missing = required - len(table)
+                if not manager.can_allocate(missing):
+                    if not manager.try_free_blocks(missing):
+                        return None
+                for _ in range(missing):
+                    table.append(manager._allocate_block().block_id)
+            allocations.append((field_name, (table, [])))
 
         main_table, slot_mapping = allocations[0][1]
         for field_name, (table, _) in allocations:
             setattr(request, field_name, table)
-        # Both helpers report "table momentarily short" as None so the caller
-        # defers the request instead of indexing past the table width.
-        if self._widen_ratio4_block_table(request) is None:
-            return None
-        if self._widen_state_block_tables(request) is None:
-            return None
+        self._widen_ratio4_block_table(request)
+        self._widen_state_block_tables(request)
         return main_table, slot_mapping
 
     def _append_deepseek_v4_slots(self, request: InferenceRequest):
