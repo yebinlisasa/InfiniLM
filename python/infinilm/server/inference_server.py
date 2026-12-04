@@ -3,15 +3,13 @@ Inference Server - HTTP API server for LLM inference.
 """
 
 # ---------------------------------------------------------------------------
-# libnnopbase.so TLS preload (must run before any torch / numpy import).
+# libnnopbase.so TLS 预加载（必须在任何 torch / numpy import 之前）
 #
-# libnnopbase.so carries a ~92KB TLS segment (g_cacheBuf 64KB, g_hashBuf 8KB,
-# ...).  If it is dlopen'ed after most other libraries, glibc has already fixed
-# dl_tls_static_size, so threads created earlier keep the old TLS block size and
-# BlockCache::get_instance()::blockCache_ reads out of bounds (observed value
-# 0x1000), then CacheAllocImpl dereferences the wild pointer -> SIGSEGV.
-# Loading it at the earliest possible point makes every later thread allocate a
-# full-size TLS block.
+# libnnopbase.so 带约 92KB TLS 段（g_cacheBuf 64KB、g_hashBuf 8KB 等）。
+# 若它在大量库之后才 dlopen，glibc 才扩大 dl_tls_static_size，此前已创建的
+# 线程 TLS 块仍为旧尺寸，访问 BlockCache::get_instance()::blockCache_ 越界
+# 读到垃圾值（实测 0x1000），在 CacheAllocImpl 解引用野指针 → SIGSEGV。
+# 在进程最早阶段 dlopen 它，使所有后续线程都分配完整 TLS 块。
 # ---------------------------------------------------------------------------
 def _preload_nnopbase_for_tls():
     try:
@@ -54,9 +52,7 @@ from infinilm.server.tool_parsers import TOOL_CALL_FORMATS, ToolCallParser
 logger = logging.getLogger(__name__)
 
 DEFAULT_STREAM_TIMEOUT = 100.0
-DEFAULT_REQUEST_TIMEOUT = float(
-    os.environ.get("INFINILM_SERVER_REQUEST_TIMEOUT", "21600.0")
-)
+DEFAULT_REQUEST_TIMEOUT = 21600.0
 
 
 def sse_json(payload):
@@ -175,7 +171,6 @@ class InferenceServer:
         pre_transpose: bool = False,
         tool_call_parser: str = "none",
         chunked_prefill_size: int = 0,
-        enable_mixed_batching: bool = False,
     ):
         """Initialize inference server.
 
@@ -242,7 +237,6 @@ class InferenceServer:
             raise ValueError("Unsupported tool call parser")
         self.tool_call_parser = tool_call_parser
         self.chunked_prefill_size = chunked_prefill_size
-        self.enable_mixed_batching = enable_mixed_batching
 
         self.engine: AsyncLLMEngine = None
 
@@ -288,7 +282,6 @@ class InferenceServer:
                 enable_prefix_caching=self.enable_prefix_caching,
                 pre_transpose=self.pre_transpose,
                 chunked_prefill_size=self.chunked_prefill_size,
-                enable_mixed_batching=self.enable_mixed_batching,
             )
             self.engine.start()
             logger.info(f"Engine initialized with model at {self.model_path}")
@@ -436,30 +429,19 @@ class InferenceServer:
         if not isinstance(sp, dict):
             sp = {}
 
-        def pick(keys: str | tuple[str, ...], default):
-            """Resolve request fields before falling back to the server default."""
-            if isinstance(keys, str):
-                keys = (keys,)
-            # Top-level OpenAI fields take priority over the compatibility
-            # sampling_params object, including when aliases are mixed.
-            for source in (data, sp):
-                for key in keys:
-                    if key in source and source[key] is not None:
-                        return source[key]
+        def pick(key: str, default):
+            # Priority: explicit top-level field > nested sampling_params > server default
+            if key in data and data.get(key) is not None:
+                return data.get(key)
+            if key in sp and sp.get(key) is not None:
+                return sp.get(key)
             return default
 
-        max_tokens = pick(
-            ("max_tokens", "max_completion_tokens", "max_new_tokens"),
-            self.max_tokens,
-        )
-        if max_tokens is not None:
-            max_tokens = int(max_tokens)
-            if max_tokens <= 0:
-                raise ValueError("max_tokens must be greater than 0")
-
-        ignore_eos = pick("ignore_eos", self.ignore_eos)
-        if not isinstance(ignore_eos, bool):
-            raise TypeError("ignore_eos must be a boolean")
+        # Accept common alias
+        max_tokens = pick("max_tokens", pick("max_completion_tokens", self.max_tokens))
+        if max_tokens is None:
+            # Some clients use max_new_tokens
+            max_tokens = pick("max_new_tokens", self.max_tokens)
 
         stop = pick("stop", None)
         if isinstance(stop, str):
@@ -469,9 +451,9 @@ class InferenceServer:
             temperature=float(pick("temperature", self.temperature)),
             top_p=float(pick("top_p", self.top_p)),
             top_k=int(pick("top_k", self.top_k)),
-            max_tokens=max_tokens,
+            max_tokens=int(max_tokens) if max_tokens is not None else None,
             stop=stop,
-            ignore_eos=ignore_eos,
+            ignore_eos=bool(pick("ignore_eos", self.ignore_eos)),
         )
 
     async def _stream_chat(self, request_id: str, data: dict, http_request: Request):
@@ -815,7 +797,6 @@ def main():
         pre_transpose=cfg.pre_transpose,
         tool_call_parser=cfg.tool_call_parser,
         chunked_prefill_size=cfg.chunked_prefill_size,
-        enable_mixed_batching=cfg.enable_mixed_batching,
     )
     server.start()
 

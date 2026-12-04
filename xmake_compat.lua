@@ -1,9 +1,15 @@
-raise = function(msg) error(msg, 2) end
+raise = function(msg)
+    -- NOTE(infini): xmake 2.9.9 project-script sandbox does not expose
+    -- global `io`/`error`; use the sandbox print and abort by returning
+    -- an empty scope below.
+    print("INFINILM_BUILD_ERROR: " .. tostring(msg))
+end
 add_includedirs("/usr/local/python3.12.13/include/python3.12")
 local PYBIND11_INCLUDE_DIR = os.getenv("PYBIND11_INCLUDE_DIR")
 if not PYBIND11_INCLUDE_DIR or not os.isdir(PYBIND11_INCLUDE_DIR) then
     raise("PYBIND11_INCLUDE_DIR must point to the pybind11 include directory")
 end
+if not PYBIND11_INCLUDE_DIR or not os.isdir(PYBIND11_INCLUDE_DIR) then return end
 
 -- Core owns SDK builds; LM consumes an explicitly installed prefix.
 local INFINI_ROOT = os.getenv("INFINI_ROOT")
@@ -21,6 +27,45 @@ local MUSA_ROOT =
 local TORCH_LIB = os.getenv("TORCH_LIB")
 local HAS_CUDA_FUSED_MOE = os.getenv("INFINILM_ENABLE_CUDA_FUSED_MOE") == "1"
 set_toolchains("gcc")
+
+-- NOTE(infini): newer xmake calls this rule `python.module`; the bundled
+-- xmake 2.9.9 only ships `python.library`, whose behaviour (no `lib` prefix,
+-- soabi extension such as `.cpython-312-aarch64-linux-gnu.so`, shared kind)
+-- is exactly what a CPython extension needs. Register the alias so that the
+-- InfiniLM xmake.lua files keep working unchanged.
+if not rule("python.module") then
+    rule("python.module")
+        on_config(function (target)
+            local soabi = target:extraconf("rules", "python.module", "soabi")
+            target:set("kind", "shared")
+            target:set("prefixname", "")
+            target:add("runenvs", "PYTHONPATH", target:targetdir())
+            if soabi then
+                import("lib.detect.find_tool")
+                local python = find_tool("python3")
+                local ext = ".so"
+                if python then
+                    local result = try { function()
+                        return os.iorunv(python.program,
+                            {"-c", "import sysconfig; print(sysconfig.get_config_var('EXT_SUFFIX'))"})
+                    end }
+                    if result then
+                        result = result:trim()
+                        if result ~= "None" and result ~= "" then
+                            ext = result
+                        end
+                    end
+                end
+                target:set("extension", ext)
+            elseif target:is_plat("windows", "mingw") then
+                target:set("extension", ".pyd")
+            else
+                target:set("extension", ".so")
+            end
+        end)
+    rule_end()
+end
+
 
 -- A build configured with `-m release` does not gain optimization unless the
 -- project selects a mode rule or optimization explicitly. Keep symbols for

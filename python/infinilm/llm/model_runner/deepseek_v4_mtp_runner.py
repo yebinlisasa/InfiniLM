@@ -1,5 +1,18 @@
 from ... import _core as infinicore
 
+import os as _os
+import sys as _sys
+
+
+def _tr(tag):
+    if _os.environ.get("INFINILM_DIAG_MTPTRACE") == "1":
+        # Timestamped so the caller can attribute wall time to each phase
+        # (target / draft / verify / refresh) instead of guessing which
+        # forward dominates the step.
+        import time as _t
+        _sys.stderr.write("MTPTRC %.6f %s\n" % (_t.time(), tag))
+        _sys.stderr.flush()
+
 
 class DeepseekV4MtpRunner:
     """One-step speculative runner backed by the checkpoint's MTP layer."""
@@ -15,7 +28,11 @@ class DeepseekV4MtpRunner:
         self.mtp_total_count = 0
 
     def forward(self, scheduler_output, model_input):
+        _tr("A_enter reqs=%d prefill=%s" % (
+            len(getattr(scheduler_output, "scheduled_requests", [])),
+            getattr(scheduler_output, "is_prefill", "?")))
         cache_ops = getattr(scheduler_output, "speculative_cache_ops", None)
+        _tr("B_cacheops=%s" % (cache_ops is not None))
         if cache_ops is None:
             return self.target_model_engine.forward(**model_input).to_numpy().tolist()
 
@@ -30,10 +47,10 @@ class DeepseekV4MtpRunner:
         #     one packed ``cu_seqlens`` batch,
         #   * ``SpeculativeCacheOps.verify_batch`` appends slots per candidate and
         #     rejects overlapping writable slots.
-        # A "len(requests) != 1" guard would serialise decode to one request per
-        # step, which makes concurrency useless (N requests run one after another
-        # while the accelerator idles).  Keep only the shape invariant the packers
-        # rely on, so ``max_batch_size`` can be raised.
+        # The previous ``len(requests) != 1`` guard serialised decode to one
+        # request per step, which made concurrency useless (4 requests ran one
+        # after another while the accelerator idled).  Keep only the shape
+        # invariant the packers rely on, so ``max_batch_size`` can be raised.
         if model_input["input_offsets"].to_numpy().size - 1 != len(requests):
             raise ValueError(
                 "Deepseek V4 MTP input_offsets must contain one entry per request plus sentinel"
@@ -41,8 +58,11 @@ class DeepseekV4MtpRunner:
 
         target_input = dict(model_input)
         target_input["sample_all_positions"] = scheduler_output.is_prefill
+        _tr("C_before_target_forward sample_all=%s" % target_input.get("sample_all_positions"))
         target_output = self.target_model_engine.forward_raw(**target_input)
+        _tr("D_after_target_forward keys=%s" % sorted(target_output.keys()))
         target_token_ids = target_output["output_ids"].to_numpy().tolist()
+        _tr("E_after_outids_n=%d" % len(target_token_ids))
         if not target_token_ids:
             return target_token_ids
 
@@ -89,8 +109,11 @@ class DeepseekV4MtpRunner:
         mtp_input = self._build_mtp_input(
             model_input, target_output["hidden_states"], target_tokens
         )
+        _tr("F_before_mtp_forward")
         mtp_output = self.target_model_engine.forward_raw(**mtp_input)
+        _tr("G_after_mtp_forward")
         mtp_tokens = mtp_output["output_ids"].to_numpy().tolist()
+        _tr("H_after_mtp_to_numpy")
         if len(mtp_tokens) != len(requests):
             raise RuntimeError("DeepSeek V4 MTP output count does not match batch")
 
@@ -107,12 +130,22 @@ class DeepseekV4MtpRunner:
         with cache_ops.verify_batch(verify_candidates) as reservation:
             verify_input = self._build_paged_verify_batch_input(verify_candidates)
             reservation.mark_submitted()
+            _tr("I_before_verify_forward cands=%d" % len(verify_candidates))
             verify_output = self.target_model_engine.forward_raw(**verify_input)
+            _tr("J_after_verify_forward")
             verify_token_ids = verify_output["output_ids"].to_numpy().tolist()
+            _tr("K_after_verify_to_numpy n=%d" % len(verify_token_ids))
             expected_count = sum(
                 len(row["draft_tokens"]) for row in verify_candidates
             )
             if len(verify_token_ids) != expected_count:
+                _sys.stderr.write(
+                    "MTP_VERIFY_MISMATCH got=%d expected=%d cands=%d offsets=%s "
+                    "verify_input_offsets=%s\n"
+                    % (len(verify_token_ids), expected_count,
+                       len(verify_candidates), input_offsets,
+                       verify_input["input_offsets"].to_numpy().tolist()))
+                _sys.stderr.flush()
                 raise RuntimeError(
                     "DeepSeek V4 MTP verification output count does not match batch"
                 )
@@ -129,7 +162,9 @@ class DeepseekV4MtpRunner:
             refresh_input = self._build_mtp_input(
                 verify_input, verify_output["hidden_states"], refresh_tokens
             )
+            _tr("L_before_refresh_forward")
             self.target_model_engine.forward_raw(**refresh_input)
+            _tr("M_after_refresh_forward")
             reservation.mark_completed()
 
             keep_lengths = []
@@ -160,7 +195,9 @@ class DeepseekV4MtpRunner:
                 keep_lengths.append(candidate["base_len"] + accepted)
                 outputs[candidate["req_idx"]] = output_tokens
 
+            _tr("N_before_commit")
             reservation.commit(keep_lengths)
+            _tr("O_after_commit")
 
         return outputs
 

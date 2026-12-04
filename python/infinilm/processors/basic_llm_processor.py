@@ -318,9 +318,9 @@ class BasicLLMProcessor(InfinilmProcessor):
         )
         current_offset = 0
 
-        for row, req in enumerate(scheduler_output.scheduled_requests):
+        for req in scheduler_output.scheduled_requests:
             num_cached = req.num_local_cached_tokens
-            if row >= scheduler_output.num_decode_requests:
+            if scheduler_output.is_prefill:
                 # Prefill phase
                 req_tokens = req.get_input_tokens()
                 # A chunked prefill schedules only part of the
@@ -380,7 +380,40 @@ class BasicLLMProcessor(InfinilmProcessor):
             block_tables.append(padded_block_table)
             for field_name, tables in deepseek_v4_block_tables.items():
                 tables.append(getattr(req, field_name[:-1]))
+            if __import__("os").environ.get("INFINILM_DIAG_PATHECK"):
+                try:
+                    _l = "phase=%s req=%s total=%d num_cached=%d prompt=%d gen=%d bt=%s r4=%s s4=%s s128=%s slot=%s\n" % (
+                        "prefill" if scheduler_output.is_prefill else "decode",
+                        str(req.request_id), req.get_total_length(),
+                        num_cached, req.get_prompt_length(),
+                        len(req.generated_token_ids),
+                        list(req.block_table), list(req.ratio4_block_table),
+                        list(req.state4_block_table), list(req.state128_block_table),
+                        list(req.slot_mapping))
+                    with open("/tmp/pathcek.log", "a") as _f:
+                        _f.write(_l); _f.flush()
+                except Exception as _e:
+                    with open("/tmp/pathcek.log","a") as _f:
+                        _f.write("ERR %r\n" % (_e,)); _f.flush()
             cu_seqlens.append(cu_seqlens[-1] + seq_len)
+
+        if __import__("os").environ.get("INFINILM_DIAG_TBLEN"):
+            import os as _os, sys as _sys
+            try:
+                _rows = []
+                for _i, _req in enumerate(scheduler_output.scheduled_requests):
+                    _rows.append({
+                        "i": _i,
+                        "total": _req.get_total_length(),
+                        "s4_len": len(_req.state4_block_table),
+                        "s128_len": len(_req.state128_block_table),
+                        "r4_len": len(_req.ratio4_block_table),
+                        "need4": _req.get_total_length() // 32,
+                    })
+                _sys.stderr.write("TBLEN %s\n" % __import__("json").dumps(_rows, separators=(",", ":")))
+                _sys.stderr.flush()
+            except Exception as _e:
+                _sys.stderr.write("TBLEN_ERR %r\n" % (_e,)); _sys.stderr.flush()
 
         def padded_deepseek_v4_table(field_name, seq_lens_list=None):
             tables = deepseek_v4_block_tables[field_name]
@@ -408,6 +441,27 @@ class BasicLLMProcessor(InfinilmProcessor):
                 [table + [0] * (width - len(table)) for table in tables],
                 dtype=infinicore.int32,
             )
+        if __import__("os").environ.get("INFINILM_DIAG_PYTAB"):
+            import os, sys
+            try:
+                _tbl = {}
+                for _req in scheduler_output.scheduled_requests:
+                    _tbl[str(_req.request_id)] = {
+                        "total": _req.get_total_length(),
+                        "bt": list(_req.block_table),
+                        "r4": list(_req.ratio4_block_table),
+                        "r128": list(_req.ratio128_block_table),
+                        "s4": list(_req.state4_block_table),
+                        "s128": list(_req.state128_block_table),
+                        "slot": list(_req.slot_mapping),
+                    }
+                sys.stderr.write("PYTAB pid=%d phase=%s %s\n" % (
+                    os.getpid(), "prefill" if scheduler_output.is_prefill else "decode",
+                    __import__("json").dumps(_tbl, separators=(",", ":"))))
+                sys.stderr.flush()
+            except Exception as _e:
+                sys.stderr.write("PYTAB_ERR %r\n" % (_e,)); sys.stderr.flush()
+
         return {
             "input_ids": self._tensor_from_list([tokens], dtype=infinicore.int64),
             "position_ids": self._tensor_from_list(position_ids, dtype=infinicore.int64),
@@ -418,18 +472,10 @@ class BasicLLMProcessor(InfinilmProcessor):
             "input_offsets": self._tensor_from_list(seq_offsets, dtype=infinicore.int32),
             "cu_seqlens": self._tensor_from_list(cu_seqlens, dtype=infinicore.int32),
             "block_tables": self._tensor_from_list(block_tables, dtype=infinicore.int32),
-            "ratio4_block_tables": padded_deepseek_v4_table(
-                "ratio4_block_tables", seq_lens
-            ),
-            "ratio128_block_tables": padded_deepseek_v4_table(
-                "ratio128_block_tables", seq_lens
-            ),
-            "state4_block_tables": padded_deepseek_v4_table(
-                "state4_block_tables", seq_lens
-            ),
-            "state128_block_tables": padded_deepseek_v4_table(
-                "state128_block_tables", seq_lens
-            ),
+            "ratio4_block_tables": padded_deepseek_v4_table("ratio4_block_tables", seq_lens),
+            "ratio128_block_tables": padded_deepseek_v4_table("ratio128_block_tables", seq_lens),
+            "state4_block_tables": padded_deepseek_v4_table("state4_block_tables", seq_lens),
+            "state128_block_tables": padded_deepseek_v4_table("state128_block_tables", seq_lens),
             "slot_mapping": self._tensor_from_list(slot_mapping, dtype=infinicore.int64),
             "temperature": temperature,
             "top_k": top_k,

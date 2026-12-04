@@ -9,6 +9,11 @@
 
 #include <cstdio>
 #include <cstdlib>
+#include <chrono>
+#include <string>
+#include <unistd.h>
+#include <pthread.h>
+#include <vector>
 
 namespace {
 bool v4_fused_w13_enabled() {
@@ -44,7 +49,68 @@ infinilm::runtime::Tensor v4_broadcast_materialized(infinilm::runtime::Runtime &
     }
     return output;
 }
+// ---- INFINILM_DIAG_HCSHAPE: validate HC operands against every contract the
+// vendor HcPre/HcPost kernels rely on (contiguity, dtype, address alignment,
+// declared extents vs the tensors the kernel actually indexes).
+inline void hc_diag_validate(const char *tag, const infinilm::runtime::Tensor &t,
+                             size_t want_ndim, size_t want_n0, size_t want_n1,
+                             size_t want_n2, size_t want_n3, size_t elem_bytes) {
+    bool bad = !t || t->ndim() != want_ndim;
+    size_t got[4] = {0, 0, 0, 0};
+    if (!bad) {
+        for (size_t i = 0; i < t->ndim(); ++i) got[i] = t->size(i);
+        if (want_n0 && got[0] != want_n0) bad = true;
+        if (want_n1 && got[1] != want_n1) bad = true;
+        if (want_n2 && got[2] != want_n2) bad = true;
+        if (want_n3 && got[3] != want_n3) bad = true;
+    }
+    uintptr_t addr = !bad ? reinterpret_cast<uintptr_t>(t->data()) : 0;
+    if (!bad && (addr % 32u) != 0) bad = true;
+    size_t numel = !bad ? t->numel() : 0;
+    std::fprintf(stderr, "HCSHAPE %s %s ndim=%zu shape=[%zu,%zu,%zu,%zu] addr=0x%llx numel=%zu%s\n",
+                 tag, bad ? "BAD" : "OK", t ? t->ndim() : 0, got[0], got[1], got[2], got[3],
+                 (unsigned long long)addr, numel,
+                 (!bad && t->numel() != 0 && (t->stride(t->ndim() - 1) != 1)) ? " NONCONTIG" : "");
+    std::fflush(stderr);
+}
 } // namespace
+
+// Stage tracing for the MTP draft forward: every probe writes a marker plus the
+// current tensor shape straight to file descriptor 2, so the last marker before
+// a crash pinpoints the stage that faulted.
+#define INFINILM_MTP_STAGE(tag, t)                                             \
+  do {                                                                         \
+    if (std::getenv("INFINILM_DIAG_MTPSTAGE") != nullptr) {                     \
+      std::string _s;                                                          \
+      try {                                                                    \
+        if (t) {                                                               \
+          _s = " shape=[";                                                     \
+          for (size_t _i = 0; _i < (t)->ndim(); ++_i) {                         \
+            _s += std::to_string((t)->size(_i));                               \
+            if (_i + 1 < (t)->ndim()) _s += ",";                               \
+          }                                                                    \
+          _s += "]";                                                           \
+        } else {                                                               \
+          _s = " <null>";                                                      \
+        }                                                                      \
+      } catch (...) { _s = " <shape-threw>"; }                                  \
+      const std::string _line = "[MTPSTAGE][tid=" +                            \
+          std::to_string(static_cast<long long>(::pthread_self())) + "] " +    \
+          std::string(tag) + _s + "\n";                                       \
+      const auto _w = ::write(2, _line.data(), _line.size());                  \
+      (void)_w;                                                                \
+    }                                                                          \
+  } while (0)
+
+#define INFINILM_MTP_STAGE_NT(tag)                                             \
+  do {                                                                         \
+    if (std::getenv("INFINILM_DIAG_MTPSTAGE") != nullptr) {                     \
+      const std::string _l = "[MTPSTAGE] " + std::string(tag) + "\n";          \
+      const auto _w = ::write(2, _l.data(), _l.size());                        \
+      (void)_w;                                                                \
+    }                                                                          \
+  } while (0)
+
 #include "../../layers/mlp/fused_activation.hpp"
 #include <infini/ops.h>
 #include "../../global_state/forward_context.hpp"
@@ -54,6 +120,7 @@ infinilm::runtime::Tensor v4_broadcast_materialized(infinilm::runtime::Runtime &
 #include "../../layers/rotary_embedding/rotary_embedding_factory.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <array>
 #include <cmath>
 #include <cstdint>
@@ -66,6 +133,13 @@ infinilm::runtime::Tensor v4_broadcast_materialized(infinilm::runtime::Runtime &
 #include <stdexcept>
 
 namespace infinilm::models::deepseek_v4 {
+
+namespace {
+// Depth of the decoder-layer loop; set by DeepseekV4Model before dispatch so
+// the per-stage probes can report which layer they are in.
+thread_local std::size_t lstage_layer = 0;
+inline std::size_t lstage_current_layer() { return lstage_layer; }
+
 // Async H2D copies must not read host memory that has already been freed.
 // These call sites fill a small int32 table on the stack; the copy is only
 // enqueued, so the buffer has to outlive the function. Each slot is reused on
@@ -78,6 +152,7 @@ std::vector<std::int32_t> &async_i32_staging(std::size_t slot, std::size_t n) {
     buf.assign(n, 0);
     return buf;
 }
+} // namespace
 namespace {
 using NoneQuant = infinilm::quantization::NoneQuantization;
 
@@ -398,8 +473,16 @@ void refresh_qli_metadata(infinilm::runtime::Runtime &runtime,
                           size_t query_length,
                           size_t key_length,
                           size_t requests = 1) {
-    auto host_storage = std::make_shared<std::array<int32_t, 1024>>(
-        make_qli_metadata_host(query_length, key_length, requests));
+    // The H2D below is asynchronous, so the host staging buffer must outlive the
+    // enqueue. A per-thread slot is reused across calls instead of being freed at
+    // return: each rank worker owns one submission thread, so consecutive
+    // refreshes on that thread are ordered on the same stream and overwriting the
+    // slot after the previous copy was enqueued is safe. Freeing a per-call
+    // buffer here left the DMA reading a released block (use-after-free).
+    thread_local std::array<int32_t, 1024> qli_host_staging{};
+    qli_host_staging = make_qli_metadata_host(query_length, key_length, requests);
+    auto host_storage = std::shared_ptr<std::array<int32_t, 1024>>(
+        &qli_host_staging, [](std::array<int32_t, 1024> *) {});
     auto host_tensor = infinilm::runtime::Tensor::from_blob(
         host_storage->data(), {host_storage->size()},
         infinilm::runtime::DataType::kInt32,
@@ -408,8 +491,6 @@ void refresh_qli_metadata(infinilm::runtime::Runtime &runtime,
     // Enqueue without syncStream: concurrent syncStream calls on different
     // rank threads trigger ACL 507015. Stream ordering ensures the copy
     // completes before subsequent kernels read the metadata.
-    // Async H2D: concurrent synchronous copies from multiple rank workers
-    // trigger ACL 507015. Stream ordering ensures correctness without sync.
     runtime.memcpyH2D(
         destination->data(), host_tensor->data(),
         destination->nbytes(), /*async=*/true);
@@ -450,16 +531,22 @@ void prepare_v4_qli_metadata_before_kernels(
         runtime, infinilm::runtime::Device{
                      infinilm::runtime::Device::Type::kCpu});
     const auto *offsets = reinterpret_cast<const int32_t *>(offsets_cpu->data());
-    auto indices_storage = std::make_shared<std::vector<int64_t>>();
-    indices_storage->reserve(requests);
+    // H2D 是异步的，host 侧缓冲必须活到拷贝完成之后。原先用局部
+    // shared_ptr，函数返回即析构，异步拷贝读到已释放内存
+    // （use-after-free，随机 SIGSEGV）。这里改用 thread_local 静态
+    // 缓冲，容量足够覆盖所有 batch，生命周期与线程一致。
+    static thread_local std::vector<int64_t> qli_last_token_staging;
+    if (qli_last_token_staging.size() < requests) {
+        qli_last_token_staging.resize(requests);
+    }
     for (size_t row = 0; row < requests; ++row) {
-        indices_storage->push_back(
-            static_cast<int64_t>(offsets[row + 1] - 1));
+        qli_last_token_staging[row] =
+            static_cast<int64_t>(offsets[row + 1] - 1);
     }
     auto indices_device = infinilm::runtime::Tensor::empty(
         runtime, {requests}, infinilm::runtime::DataType::kInt64);
     runtime.memcpyH2D(
-        indices_device->data(), indices_storage->data(),
+        indices_device->data(), qli_last_token_staging.data(),
         requests * sizeof(int64_t), /*async=*/true);
     metadata.last_token_ids = std::move(indices_device);
 
@@ -671,9 +758,42 @@ void apply_v4_partial_rope(
         static_cast<int64_t>(head_dim));
 }
 
-// Drop vendor sentinel slot rows before scattering. The vendor metadata emits
-// [-1, 31] for every over-allocated row. A -1 block id becomes a huge
-// (unsigned) device offset: the AiCore writes outside the cache tensor and the
+
+
+// DIAG: synchronises the stream after each submit and reports the verdict, so
+// an asynchronous device fault is attributed to the submit that caused it
+// instead of to whichever op the next D2H lands on.
+inline void v4_checkpoint(const char *kind, size_t layer_idx,
+                          size_t compress_ratio, size_t rows,
+                          infinilm::global_state::ForwardContext &forward_context) {
+    if (std::getenv("INFINILM_DIAG_SYNC") == nullptr) {
+        return;
+    }
+    auto &runtime = forward_context.require_runtime();
+    long past = -1;
+    const auto &m = forward_context.attn_metadata;
+    if (m.past_sequence_lengths) {
+        auto host = m.past_sequence_lengths.value()->to(
+            runtime, infinilm::runtime::Device{
+                         infinilm::runtime::Device::Type::kCpu});
+        if (host->numel()) {
+            past = reinterpret_cast<const int32_t *>(host->data())[0];
+        }
+    }
+    static std::atomic<long> ck_no{0};
+    const long n = ck_no.fetch_add(1);
+    // syncStream() throws when the device reports an error, which is exactly
+    // the attribution point we want.
+    runtime.syncStream();
+    std::fprintf(stderr, "V4CHECK n=%ld %s L=%zu r=%zu rows=%zu past=%ld ok\n",
+                 n, kind, layer_idx, compress_ratio, rows, past);
+    std::fflush(stderr);
+}
+
+// CompressorMetadata marks rows it could not resolve with a (-1, pad) slot.
+// ScatterNdUpdateV2 indexes the destination cache directly, so handing it a
+// negative block id turns into a bogus (or, via the view-stride path, a huge
+// unsigned) device offset: the AiCore writes outside the cache tensor and the
 // corruption only surfaces later in an unrelated kernel. Drop those rows on
 // the host before scattering; the caller passes the surviving row indices to
 // compact the matching updates tensor.
@@ -764,6 +884,24 @@ void update_shared_kv_cache(
     }
     auto k_cache = cache->narrow({{0, 0, 1}})->squeeze(0);
     auto v_cache = cache->narrow({{0, 1, 1}})->squeeze(0);
+    if (std::getenv("INFINILM_DIAG_RSAC") != nullptr) {
+        static int seq = 0;
+        int s = ++seq;
+        auto dump = [&](const char *tag, const infinilm::runtime::Tensor &t) {
+            std::string s2 = std::string("[RSAC] #") + std::to_string(s) + " " + tag + " shape=[";
+            for (auto d : t->shape()) { s2 += std::to_string(d) + ","; }
+            s2 += "]";
+            std::fprintf(stderr, "%s\\n", s2.c_str());
+        };
+        dump("kv", kv); dump("kc", k_cache); dump("vc", v_cache);
+        dump("slots", slot_mapping);
+        auto h = slot_mapping->to(runtime, infinilm::runtime::Device{infinilm::runtime::Device::Type::kCpu});
+        const auto *p = reinterpret_cast<const int32_t *>(h->data());
+        long mn = 1L<<40, mx = -(1L<<40);
+        for (size_t i = 0; i < slot_mapping->numel(); ++i) { if (p[i]<mn) mn=p[i]; if (p[i]>mx) mx=p[i]; }
+        std::fprintf(stderr, "[RSAC] #%d slot_min=%ld slot_max=%ld numel=%ld\\n", s, mn, mx, (long)slot_mapping->numel());
+    }
+
     auto config = infinilm::execution::paged_cache_checks::validate(
         runtime, k_cache, v_cache, kv, kv, slot_mapping);
     if (!config) {
@@ -775,6 +913,16 @@ void update_shared_kv_cache(
         runtime, infinilm::execution::RecordingPolicy::AllowHostReplay, *config,
         kv, kv, slot_mapping, scale, scale, std::string{"auto"},
         k_cache, v_cache);
+    {
+        static std::atomic<long> rk_no{0};
+        if (std::getenv("INFINILM_DIAG_SYNC") != nullptr) {
+            const long n = rk_no.fetch_add(1);
+            runtime.syncStream();
+            std::fprintf(stderr, "V4CHECK n=%ld ReshapeAndCacheFlash rows=%zu ok\n",
+                         n, kv->size(0));
+            std::fflush(stderr);
+        }
+    }
     INFINILM_TRACE_OP(PagedCaching, k_cache);
 }
 
@@ -870,7 +1018,7 @@ infinilm::runtime::Tensor sparse_shared_kv_attention(
         static_cast<int64_t>(requests),
         static_cast<int64_t>(max_query), static_cast<int64_t>(max_kv),
         int64_t{0}, int64_t{0}, int64_t{1}, int64_t{4}, int64_t{3},
-        int64_t{127}, int64_t{0}, std::string{"TND"},
+        kOriWinLeft, int64_t{0}, std::string{"TND"},
         std::string{"PA_ND"}, true, false);
         sas_state->ready = true;
     }
@@ -886,7 +1034,7 @@ infinilm::runtime::Tensor sparse_shared_kv_attention(
         *metadata.total_sequence_lengths, sinks, sas_metadata,
         1.0 / std::sqrt(static_cast<double>(head_dim)), int64_t{1},
         int64_t{4}, int64_t{3}, static_cast<int64_t>(ori_kv->stride(0)),
-        int64_t{0}, int64_t{127}, int64_t{0},
+        int64_t{0}, kOriWinLeft, int64_t{0},
         std::string{"TND"}, std::string{"PA_ND"}, false);
     INFINILM_TRACE_OP(MultiheadAttentionVarlen, output);
     return output;
@@ -897,6 +1045,7 @@ infinilm::runtime::Tensor compressed_sparse_shared_kv_attention(
     const infinilm::runtime::Tensor &query,
     const infinilm::runtime::Tensor &kv,
     const infinilm::runtime::Tensor &hidden_states,
+    const infinilm::runtime::Tensor &hid_om_positions,
     const infinilm::runtime::Tensor &indexer_query,
     const infinilm::runtime::Tensor &indexer_weights,
     size_t layer_idx,
@@ -928,6 +1077,65 @@ infinilm::runtime::Tensor compressed_sparse_shared_kv_attention(
             "DeepseekV4 compressed attention requires paged sequence metadata");
     }
     const size_t requests = metadata.total_sequence_lengths.value()->size(0);
+    // DIAG: CSSA entry. `sample_all=True` feeds the whole prompt as query rows;
+    // printing the magnitudes shows whether the compressor path is being asked
+    // to reduce far more rows than a decode step would.
+    if (std::getenv("INFINILM_DIAG_CSSA") != nullptr) {
+        std::fprintf(stderr,
+                     "CSSA L=%zu r=%zu qrows=%zu reqs=%zu past=%d\n",
+                     layer_idx, compress_ratio,
+                     static_cast<size_t>(query->size(0)),
+                     static_cast<size_t>(requests),
+                     metadata.first_past_sequence_length.value_or(-1));
+        std::fflush(stderr);
+    }
+    // DIAG: body checksum. Identical dumps from every layer reachable at a
+    // given past step prove the layer forward bodies are not the differentiator
+    // for a step that only crashes on some ranks.
+    if (std::getenv("INFINILM_DIAG_BODYSUM") != nullptr) {
+        auto cpu_dev = infinilm::runtime::Device{
+            infinilm::runtime::Device::Type::kCpu};
+        char bb[512];
+        int m = std::snprintf(bb, sizeof bb, "BODYSUM L=%zu r=%zu", layer_idx, compress_ratio);
+        auto add_i32 = [&](const char *name, const infinilm::runtime::Tensor &t) {
+            if (!t) { m += std::snprintf(bb + m, sizeof bb - m, " %s=none", name); return; }
+            auto h = t->to(runtime, cpu_dev);
+            const auto *v = reinterpret_cast<const int32_t *>(h->data());
+            long long acc = 0;
+            for (size_t i = 0; i < h->numel(); ++i) acc = acc * 131 + v[i];
+            m += std::snprintf(bb + m, sizeof bb - m, " %s=%lld", name, acc);
+        };
+        auto add_bytes = [&](const char *name, const infinilm::runtime::Tensor &t) {
+            if (!t) { m += std::snprintf(bb + m, sizeof bb - m, " %s=none", name); return; }
+            auto h = t->to(runtime, cpu_dev);
+            const auto *v = reinterpret_cast<const unsigned char *>(h->data());
+            long long acc = 0;
+            for (size_t i = 0; i < h->nbytes(); ++i) acc = acc * 131 + v[i];
+            m += std::snprintf(bb + m, sizeof bb - m, " %s=%lld", name, acc);
+        };
+        auto add_i64 = [&](const char *name, const infinilm::runtime::Tensor &t) {
+            if (!t) { m += std::snprintf(bb + m, sizeof bb - m, " %s=none", name); return; }
+            auto h = t->to(runtime, cpu_dev);
+            const size_t n = h->nbytes() / 8;
+            const auto *v = reinterpret_cast<const long long *>(h->data());
+            long long acc = 0;
+            for (size_t i = 0; i < n; ++i) acc = acc * 131 + v[i];
+            m += std::snprintf(bb + m, sizeof bb - m, " %s=%lld", name, acc);
+        };
+        add_i32("iofs", *metadata.input_offsets);
+        add_i32("past", *metadata.past_sequence_lengths);
+        add_i32("total", *metadata.total_sequence_lengths);
+        add_i32("btab", *metadata.block_tables);
+        if (metadata.ratio4_block_tables) add_i32("btab4", *metadata.ratio4_block_tables);
+        if (metadata.state4_block_tables) add_i32("sbt4", *metadata.state4_block_tables);
+        add_i64("pos", hid_om_positions);
+        add_bytes("hid", hidden_states);
+        add_bytes("q", query);
+        add_bytes("kv", kv);
+        m += std::snprintf(bb + m, sizeof bb - m, "\n");
+        std::fwrite(bb, 1, static_cast<size_t>(m), stderr);
+        std::fflush(stderr);
+    }
     const auto &compressed_block_table =
         compress_ratio == 4
             ? (metadata.ratio4_block_tables
@@ -936,15 +1144,47 @@ infinilm::runtime::Tensor compressed_sparse_shared_kv_attention(
             : (metadata.ratio128_block_tables
                    ? *metadata.ratio128_block_tables
                    : metadata.block_tables.value());
+    // DIAG: when SBTZERO is set, submit an all-zero state block table so the
+    // kernel's `if (idInBlockTable != 0)` guard (compressor_block_vec_full_load.h:689)
+    // skips every state read/write. Decides whether EZ9999 comes from state addressing.
+    std::optional<infinilm::runtime::Tensor> sbtzero_hold;
+    const auto &sbtzero_src_ptr =
+        compress_ratio == 4 ? metadata.state4_block_tables
+                            : metadata.state128_block_tables;
+    if (sbtzero_src_ptr
+        && std::getenv("INFINILM_DIAG_SBTZERO") != nullptr) {
+        const auto &src = *sbtzero_src_ptr;
+        // In-tree recipe (see the slots fill near :747): allocate the tensor on
+        // the runtime device, then memcpyH2D the zero payload into it.
+        std::vector<int32_t> zeros(src->numel(), 0);
+        auto zbuf = infinilm::runtime::Tensor::empty(
+            runtime, src->shape(), infinilm::runtime::DataType::kInt32);
+        runtime.memcpyH2D(zbuf->data(), zeros.data(),
+                          zeros.size() * sizeof(int32_t), /*async=*/true);
+        sbtzero_hold = zbuf;
+        if (getenv("INFINILM_DIAG_SBTZERO_ALL") != nullptr
+            || (layer_idx == 2)) {
+            std::fprintf(stderr, "SBTZERO L=%zu r=%zu n=%zu\n",
+                         layer_idx, compress_ratio, zbuf->numel());
+            std::fflush(stderr);
+        }
+    }
     auto state_block_table =
         compress_ratio == 4
-            ? (metadata.state4_block_tables
+            ? (sbtzero_hold ? *sbtzero_hold
+               : (metadata.state4_block_tables
                    ? *metadata.state4_block_tables
-                   : metadata.block_tables.value())
+                   : metadata.block_tables.value()))
             : (metadata.state128_block_tables
                    ? *metadata.state128_block_tables
                    : metadata.block_tables.value());
 
+    // DIAG: the state block table (and the compressed block table) as the
+    // kernel will read them. The kernel indexes blockTableGm as
+    // batchIdx*maxBlockNumPerBatch + seqIdx/blockSize, so a per-forward table
+    // that is exactly as wide as one request's own blocks under-addresses as
+    // soon as seqIdx runs past it -- the kernel then reads whatever int32 sits
+    // past the tensor and turns it into a stateCache GM offset (SCALAR EZ9999).
     auto &ori_cache_storage = forward_context.kv_cache_vec.at(
         cache_index(layer_idx, CacheSlot::SlidingWindow));
     auto &cmp_cache_storage = forward_context.kv_cache_vec.at(
@@ -953,6 +1193,75 @@ infinilm::runtime::Tensor compressed_sparse_shared_kv_attention(
         cache_index(layer_idx, CacheSlot::CompressorState));
     if (!ori_cache_storage || !cmp_cache_storage || !state_cache) {
         throw std::invalid_argument("DeepseekV4 compressed attention cache is missing");
+    }
+
+    // DIAG: report the Compressor state table as the kernel sees it, together
+    // with the real capacity of the cache it indexes. The vendor kernel does
+    //   idInBlockTable = blockTableGm.GetValue(...)               (int32)
+    //   stateOffset    = idInBlockTable * stateCacheStrideDim0    (uint64)
+    // with no negative/sentinel guard, so BOTH a -1 pad and an id >= capacity
+    // become an MTE invalid-GM-address. Printing min/max plus the pad count is
+    // what distinguishes those two failure modes.
+    if (std::getenv("INFINILM_DIAG_SBTMAX") != nullptr) {
+        auto cpu_d = infinilm::runtime::Device{
+            infinilm::runtime::Device::Type::kCpu};
+        auto h_sbt = state_block_table->to(runtime, cpu_d);
+        auto h_cbt = compressed_block_table->to(runtime, cpu_d);
+        const auto *vs = reinterpret_cast<const int32_t *>(h_sbt->data());
+        const auto *vc = reinterpret_cast<const int32_t *>(h_cbt->data());
+        int sbt_min = 0x7fffffff, sbt_max = -0x7fffffff;
+        int cbt_min = 0x7fffffff, cbt_max = -0x7fffffff;
+        size_t sbt_pad = 0, cbt_pad = 0;
+        for (size_t i = 0; i < h_sbt->numel(); ++i) {
+            const int v = vs[i];
+            if (v < sbt_min) sbt_min = v;
+            if (v > sbt_max) sbt_max = v;
+            if (v < 0) ++sbt_pad;
+        }
+        for (size_t i = 0; i < h_cbt->numel(); ++i) {
+            const int v = vc[i];
+            if (v < cbt_min) cbt_min = v;
+            if (v > cbt_max) cbt_max = v;
+            if (v < 0) ++cbt_pad;
+        }
+        const size_t state_cap = state_cache->size(0);
+        const size_t cmp_cap = cmp_cache_storage->size(1);
+        std::fprintf(
+            stderr,
+            "SBTMAX L=%zu r=%zu sbt=[%zu,%zu] cap=%zu min=%d max=%d pad=%zu "
+            "cbt=[%zu,%zu] cbtcap=%zu cbtmin=%d cbtmax=%d cbtpad=%zu\n",
+            layer_idx, compress_ratio, h_sbt->size(0), h_sbt->size(1),
+            state_cap, sbt_min, sbt_max, sbt_pad, h_cbt->size(0),
+            h_cbt->size(1), cmp_cap, cbt_min, cbt_max, cbt_pad);
+        std::fflush(stderr);
+        if (sbt_max >= static_cast<int>(state_cap)
+            || cbt_max >= static_cast<int>(cmp_cap)
+            || sbt_min < 0 || cbt_min < 0) {
+            std::fprintf(stderr,
+                         "SBTMAX_OOB L=%zu r=%zu sbt_oob=%d cbt_oob=%d\n",
+                         layer_idx, compress_ratio,
+                         sbt_max >= static_cast<int>(state_cap) ? 1 : 0,
+                         cbt_max >= static_cast<int>(cmp_cap) ? 1 : 0);
+            std::fflush(stderr);
+        }
+        // DIAG: the Compressor also takes cu_seqlens (input_offsets) and
+        // start_pos (past_sequence_lengths) as int32 vectors. A negative value
+        // in EITHER one becomes a wrapped 64-bit address exactly like a -1
+        // block id, so dump both alongside the table.
+        auto h_off = metadata.input_offsets.value()->to(runtime, cpu_d);
+        auto h_pos = metadata.past_sequence_lengths.value()->to(runtime, cpu_d);
+        const auto *vo = reinterpret_cast<const int32_t *>(h_off->data());
+        const auto *vp = reinterpret_cast<const int32_t *>(h_pos->data());
+        std::fprintf(stderr, "SBTIN L=%zu r=%zu off=[", layer_idx, compress_ratio);
+        for (size_t i = 0; i < h_off->numel() && i < 8; ++i) {
+            std::fprintf(stderr, "%d,", (int)vo[i]);
+        }
+        std::fprintf(stderr, "] pos=[");
+        for (size_t i = 0; i < h_pos->numel() && i < 8; ++i) {
+            std::fprintf(stderr, "%d,", (int)vp[i]);
+        }
+        std::fprintf(stderr, "]\n");
+        std::fflush(stderr);
     }
     update_shared_kv_cache(
         runtime, kv, ori_cache_storage, *metadata.slot_mapping);
@@ -964,6 +1273,17 @@ infinilm::runtime::Tensor compressed_sparse_shared_kv_attention(
             ? metadata.compressed_rows_ratio4
             : metadata.compressed_rows_ratio128;
     size_t rows;
+    if (std::getenv("INFINILM_DIAG_ROWSPROBE2") != nullptr) {
+        std::fprintf(stderr, "ROWSPROBE2 L=%zu r=%zu has_exact=%d exact=%zu q0=%zu reqs=%ld\n",
+                     layer_idx, compress_ratio, (int)exact_rows.has_value(),
+                     exact_rows.has_value() ? exact_rows.value() : (size_t)0,
+                     query->size(0), (long)requests);
+    }
+    // Hard contract from the vendor tiling (compressor_tiling.cpp:835):
+    //   ropeSin/ropeCos/cmpKvOut dim0 == min(tokenSize, tokenSize/r + B) <= tokenSize
+    // tokenSize is the number of hidden rows fed to the kernel, so `rows` can
+    // never exceed it; exceeding it makes the tiling reject the call (561002).
+    const size_t token_rows = query->size(0);
     if (exact_rows.has_value()) {
         rows = exact_rows.value();
         if (rows == 0) {
@@ -976,11 +1296,6 @@ infinilm::runtime::Tensor compressed_sparse_shared_kv_attention(
             rows = 1;
         }
     }
-    // Hard contract from the vendor tiling (compressor_tiling.cpp:835):
-    //   ropeSin/ropeCos/cmpKvOut dim0 == min(tokenSize, tokenSize/r + B) <= tokenSize
-    // tokenSize is the number of hidden rows fed to the kernel, so `rows` can
-    // never exceed it; exceeding it makes the tiling reject the call (561002).
-    const size_t token_rows = query->size(0);
     if (rows > token_rows) {
         rows = token_rows == 0 ? 1 : token_rows;
     }
@@ -989,7 +1304,8 @@ infinilm::runtime::Tensor compressed_sparse_shared_kv_attention(
     // exact count is zero there are no complete groups so skip the scatter.
     // The compressor still runs with 1 row to maintain streaming state.
     const bool skip_compressed_scatter =
-        exact_rows.has_value() && exact_rows.value() == 0;
+        (exact_rows.has_value() && exact_rows.value() == 0)
+        || std::getenv("INFINILM_DIAG_NOSCATTER") != nullptr;
     if (!rope || !rope->compressor_cos_cache()
         || !rope->compressor_sin_cache()) {
         throw std::invalid_argument("DeepseekV4 compressor requires fp32 interleaved RoPE caches");
@@ -1038,17 +1354,180 @@ infinilm::runtime::Tensor compressed_sparse_shared_kv_attention(
     const auto &compress_cos = compressor_state->cos;
     const auto &compress_sin = compressor_state->sin;
     auto compress_slots = compressor_state->slots;
-    {
-        infinilm::execution::submit<infini::ops::CompressorMetadata>(
-            runtime, infini::ops::CompressorMetadata::DefaultConfig(runtime.device().type()),
-            compress_cos, compress_sin, compress_slots,
-            rope->compressor_cos_cache(), rope->compressor_sin_cache(),
-            *metadata.input_offsets, *metadata.past_sequence_lengths,
-            compressed_block_table, static_cast<int64_t>(block_size), int64_t{2},
-            static_cast<int64_t>(compress_ratio), static_cast<int64_t>(requests));
+    const bool fresh_forward = compressor_inserted;
+    // DIAG: dump the per-step compressor metadata as computed (slots/sin/cos)
+    // once per forward, before any layer mutates the state buffers.
+    if (std::getenv("INFINILM_DIAG_SLOTS") != nullptr) {
+        static std::atomic<long> slot_dump_no{0};
+        const long nd = slot_dump_no.fetch_add(1);
+        if (compress_ratio == 4) {
+            auto cpu_dev = infinilm::runtime::Device{
+                infinilm::runtime::Device::Type::kCpu};
+            auto hs = compress_slots->to(runtime, cpu_dev);
+            auto hn = compress_sin->to(runtime, cpu_dev);
+            auto hc = compress_cos->to(runtime, cpu_dev);
+            const auto *sl = reinterpret_cast<const int32_t *>(hs->data());
+            const auto *sn = reinterpret_cast<const float *>(hn->data());
+            const auto *cs = reinterpret_cast<const float *>(hc->data());
+            std::fprintf(stderr, "SLOTS n=%ld L=%zu r=%zu rows=%zu ready=%d slots=",
+                nd, layer_idx, compress_ratio, rows,
+                (int)compressor_state->ready);
+            for (size_t i = 0; i < hs->numel(); ++i) std::fprintf(stderr, "%d,", (int)sl[i]);
+            std::fprintf(stderr, " sin0=%.5f cos0=%.5f sin16=%.5f cos16=%.5f\n",
+                hn->numel() ? sn[0] : 0.0f, hc->numel() ? cs[0] : 0.0f,
+                hn->numel() > 16 ? sn[16] : 0.0f,
+                hc->numel() > 16 ? cs[16] : 0.0f);
+            std::fflush(stderr);
+        }
+    }
+    if (std::getenv("INFINILM_DIAG_FWDNO") != nullptr) {
+        static std::atomic<long> fwd_no{0};
+        const long n = fwd_no.fetch_add(1);
+        auto hp = metadata.past_sequence_lengths.value()->to(runtime, infinilm::runtime::Device{
+            infinilm::runtime::Device::Type::kCpu});
+        auto ho = metadata.input_offsets.value()->to(runtime, infinilm::runtime::Device{
+            infinilm::runtime::Device::Type::kCpu});
+        auto ht = metadata.total_sequence_lengths.value()->to(runtime, infinilm::runtime::Device{
+            infinilm::runtime::Device::Type::kCpu});
+        const int32_t *pp = reinterpret_cast<const int32_t*>(hp->data());
+        const int32_t *po = reinterpret_cast<const int32_t*>(ho->data());
+        const int32_t *pt = reinterpret_cast<const int32_t*>(ht->data());
+        std::string extra;
+        {
+            char eb[256];
+            for (size_t i = 0; i < hp->numel() && i < 2; ++i) {
+                std::snprintf(eb, sizeof eb, " r%zu[%d/%d/%d]",
+                    i, pp[i], po[i], pt[i]);
+                extra += eb;
+            }
+        }
+        std::fprintf(stderr, "FWDBEGIN n=%ld rows=%zu reqs=%zu past=[%d,%d] off=[%d,%d] total=[%d,%d]%s\n",
+            n, rows, hp->numel(), pp[0], hp->numel()>1?pp[1]:-1,
+            po[0], ho->numel()>1?po[1]:-1, pt[0], ht->numel()>1?pt[1]:-1,
+            extra.c_str());
+        std::fflush(stderr);
+    }
+    // CompressorMetadata writes the SAME `compressor_state->ready` flag as the
+    // next layer's Compressor invocation, and the state lives in the per-forward
+    // context. Sharing `ready` across layers made the metadata step depend on
+    // which layer happened to run first: with several in-flight requests the
+    // mask differs per layer (see the hook in rank_worker), yet the first
+    // layer's mask was reused by every other layer. Compute it on EVERY layer
+    // pass so each layer sees the mask for its own inputs. (INFINILM_DIAG_SKIP_CMP
+    // still skips the Compressor submit itself, for bisection only.)
+    if (true) {
+    infinilm::execution::submit<infini::ops::CompressorMetadata>(
+        runtime, infini::ops::CompressorMetadata::DefaultConfig(runtime.device().type()),
+        compress_cos, compress_sin, compress_slots,
+        rope->compressor_cos_cache(), rope->compressor_sin_cache(),
+        *metadata.input_offsets, *metadata.past_sequence_lengths,
+        compressed_block_table, static_cast<int64_t>(block_size), int64_t{2},
+        static_cast<int64_t>(compress_ratio), static_cast<int64_t>(requests));
         compressor_state->ready = true;
+        if (std::getenv("INFINILM_DIAG_CMPMETA") != nullptr) {
+            auto &rt2 = forward_context.require_runtime();
+            try {
+                auto h_slots = compress_slots->to(rt2, infinilm::runtime::Device{
+                    infinilm::runtime::Device::Type::kCpu});
+                auto h_past = metadata.past_sequence_lengths.value()->to(rt2, infinilm::runtime::Device{
+                    infinilm::runtime::Device::Type::kCpu});
+                auto h_total = metadata.total_sequence_lengths.value()->to(rt2, infinilm::runtime::Device{
+                    infinilm::runtime::Device::Type::kCpu});
+                auto h_off = metadata.input_offsets.value()->to(rt2, infinilm::runtime::Device{
+                    infinilm::runtime::Device::Type::kCpu});
+                auto h_tab = compressed_block_table->to(rt2, infinilm::runtime::Device{
+                    infinilm::runtime::Device::Type::kCpu});
+                const int32_t *sl = reinterpret_cast<const int32_t *>(h_slots->data());
+                std::string s;
+                char buf[384];
+                std::snprintf(buf, sizeof buf, "META r=%zu L=%zu rows=%zu skip=%d past=",
+                    compress_ratio, layer_idx, rows, (int)skip_compressed_scatter);
+                s += buf;
+                const uint32_t *pi = reinterpret_cast<const uint32_t*>(h_past->data());
+                for (size_t i=0;i<h_past->numel();++i){std::snprintf(buf,sizeof buf,"%d,",(int)pi[i]); s+=buf;}
+                s += " total=";
+                pi = reinterpret_cast<const uint32_t*>(h_total->data());
+                for (size_t i=0;i<h_total->numel();++i){std::snprintf(buf,sizeof buf,"%d,",(int)pi[i]); s+=buf;}
+                s += " off=";
+                pi = reinterpret_cast<const uint32_t*>(h_off->data());
+                for (size_t i=0;i<h_off->numel();++i){std::snprintf(buf,sizeof buf,"%d,",(int)pi[i]); s+=buf;}
+                s += " tab=";
+                pi = reinterpret_cast<const uint32_t*>(h_tab->data());
+                for (size_t i=0;i<std::min<size_t>(h_tab->numel(),8);++i){std::snprintf(buf,sizeof buf,"%d,",(int)pi[i]); s+=buf;}
+                s += " slots=";
+                for (size_t i=0;i<h_slots->numel();++i){std::snprintf(buf,sizeof buf,"%d,",(int)sl[i]); s+=buf;}
+                std::fprintf(stderr, "%s\n", s.c_str());
+            } catch (const std::exception &e) {
+                std::fprintf(stderr, "META dump threw: %s\n", e.what());
+            }
+            std::fflush(stderr);
+        }
     }
 
+    // DIAG: after meta ran, dump slots/sin/cos despite the util masks
+    if (std::getenv("INFINILM_DIAG_CMPMETA") != nullptr) {
+        auto &rt3 = forward_context.require_runtime();
+        try {
+            auto hs = compress_slots->to(rt3, infinilm::runtime::Device{
+                infinilm::runtime::Device::Type::kCpu});
+            auto hsin = compress_sin->to(rt3, infinilm::runtime::Device{
+                infinilm::runtime::Device::Type::kCpu});
+            const int32_t *sl = reinterpret_cast<const int32_t*>(hs->data());
+            const float *sn = reinterpret_cast<const float*>(hsin->data());
+            std::string s; char b[128];
+            std::snprintf(b,sizeof b,"SLOTDUMP r=%zu L=%zu rows=%zu slots=", compress_ratio, layer_idx, rows); s+=b;
+            for (size_t i=0;i<hs->numel();++i){std::snprintf(b,sizeof b,"%d,",(int)sl[i]); s+=b;}
+            s+=" sin=";
+            for (size_t i=0;i<std::min<size_t>(hsin->numel(),8);++i){std::snprintf(b,sizeof b,"%.4f,",sn[i]); s+=b;}
+            std::fprintf(stderr, "%s\n", s.c_str());
+        } catch (const std::exception &e) { std::fprintf(stderr,"SLOTDUMP threw %s\n", e.what()); }
+        std::fflush(stderr);
+    }
+    if (std::getenv("INFINILM_DIAG_CROWROWS") != nullptr) {
+        char cb[512]; int cm=0;
+        auto hist = metadata.past_sequence_lengths.value()->to(runtime, infinilm::runtime::Device{infinilm::runtime::Device::Type::kCpu});
+        const int32_t *pv2 = reinterpret_cast<const int32_t*>(hist->data());
+        cm += std::snprintf(cb+cm, sizeof(cb)-cm, "CROWROWS r=%zu L=%zu rows=%zu skip=%d past=", compress_ratio, layer_idx, rows, (int)skip_compressed_scatter);
+        for (size_t z=0; z<hist->numel() && cm<(int)sizeof(cb)-16; ++z) cm += std::snprintf(cb+cm, sizeof(cb)-cm, "%d,", (int)pv2[z]);
+        cm += std::snprintf(cb+cm, sizeof(cb)-cm, "\n");
+        std::fwrite(cb,1,(size_t)cm,stderr); std::fflush(stderr);
+    }
+    // ---- PROBE_B: dump compressor metadata buffers + ready flag ----
+    if (std::getenv("CMP_PROBE") != nullptr) {
+        char b2[2048];
+        int m = 0;
+        auto app2 = [&](const char *fmt, auto... args) {
+            m += std::snprintf(b2 + m, sizeof(b2) - m, fmt, args...);
+        };
+        app2("PROBE_B ratio=%zu rows=%zu skip=%d ready=%d slots=[", compress_ratio, rows,
+             (int)skip_compressed_scatter, (int)compressor_state->ready);
+        for (size_t d = 0; d < compress_slots->ndim(); ++d) app2("%s%zu", d ? "," : "", compress_slots->size(d));
+        app2("]{");
+        auto hs = compress_slots->to(runtime, infinilm::runtime::Device{
+            infinilm::runtime::Device::Type::kCpu});
+        const int32_t *sv = reinterpret_cast<const int32_t *>(hs->data());
+        for (size_t i = 0; i < hs->numel(); ++i) app2("%s%d", i ? "," : "", sv[i]);
+        app2("} sin=[");
+        for (size_t d = 0; d < compress_sin->ndim(); ++d) app2("%s%zu", d ? "," : "", compress_sin->size(d));
+        app2("]\\n");
+        std::fwrite(b2, 1, static_cast<size_t>(m), stderr);
+        std::fflush(stderr);
+    }
+    if (const char *forced = std::getenv("INFINILM_DIAG_FORCE_SLOT")) {
+        const int32_t v0 = forced[0] >= 0 ? forced[0] - '0' : -1;
+        auto hs = compress_slots->to(runtime, infinilm::runtime::Device{
+            infinilm::runtime::Device::Type::kCpu});
+        auto *ds = reinterpret_cast<int32_t *>(hs->data());
+        for (size_t i = 0; i + 1 < hs->numel(); i += 2) { ds[i] = v0; ds[i + 1] = 31; }
+        compress_slots->copy_from(runtime, hs);
+        auto p_new = infinilm::runtime::Tensor::empty(
+            runtime, compress_slots->shape(), infinilm::runtime::DataType::kInt32);
+        p_new->copy_from(runtime, hs);
+        compress_slots = p_new;
+        std::fprintf(stderr, "FORCESLOT r=%zu L=%zu rows=%zu slot=(%d,31) ptr=%p\n",
+                     compress_ratio, layer_idx, rows, v0, (void*)p_new->data());
+        std::fflush(stderr);
+    }
     const size_t coff = compressor_wkv->size(0) / head_dim;
     if ((coff != 1 && coff != 2)
         || compressor_wkv->size(0) != compressor_wgate->size(0)) {
@@ -1059,9 +1538,143 @@ infinilm::runtime::Tensor compressed_sparse_shared_kv_attention(
     auto flat_hidden = hidden_states->view(
         {hidden_states->numel() / hidden_states->shape().back(),
          hidden_states->shape().back()});
+    // tokenSize is the full hidden row count (see compressor_tiling.cpp:835);
+    // ropeSin must be min(tokenSize, tokenSize/r+batchSize) rows instead.
+    (void)rows;
+    // ---- PROBE_A: single-buffer atomic dump (avoids multi-rank interleave) ----
+    {
+        static std::atomic<long> probe_count{0};
+        const long call_no = ++probe_count;
+        if (std::getenv("CMP_PROBE") != nullptr) {
+            char buf[4096];
+            int n = 0;
+            auto append = [&](const char *fmt, auto... args) {
+                n += std::snprintf(buf + n, sizeof(buf) - n, fmt, args...);
+            };
+            append("PROBE_A call=%ld rows=%zu ratio=%zu coff=%zu state_cache=[", call_no, rows, compress_ratio, coff);
+            for (size_t d = 0; d < state_cache->ndim(); ++d) append("%s%zu", d ? "," : "", state_cache->size(d));
+            append("] hidden=[");
+            for (size_t d = 0; d < flat_hidden->ndim(); ++d) append("%s%zu", d ? "," : "", flat_hidden->size(d));
+            append("]");
+            auto append_i32 = [&](const char *name, const infinilm::runtime::Tensor &t, size_t limit) {
+                append(" %s=[", name);
+                for (size_t d = 0; d < t->ndim(); ++d) append("%s%zu", d ? "," : "", t->size(d));
+                append("]{");
+                if (t->numel() <= limit) {
+                    auto host = t->to(runtime, infinilm::runtime::Device{
+                        infinilm::runtime::Device::Type::kCpu});
+                    const int32_t *v = reinterpret_cast<const int32_t *>(host->data());
+                    for (size_t i = 0; i < host->numel(); ++i) append("%s%d", i ? "," : "", v[i]);
+                } else {
+                    append("...");
+                }
+                append("}");
+            };
+            append_i32("sbt", state_block_table, 256);
+            append_i32("iofs", *metadata.input_offsets, 16);
+            append_i32("past", *metadata.past_sequence_lengths, 16);
+            if (metadata.total_sequence_lengths)
+                append_i32("total", metadata.total_sequence_lengths.value(), 16);
+            append("\n");
+            std::fwrite(buf, 1, static_cast<size_t>(n), stderr);
+            std::fflush(stderr);
+        }
+    }
+    // ---- END PROBE_A ----
+    if (std::getenv("INFINILM_DIAG_CMP_ZERO") != nullptr) {
+        runtime.setDeviceMemoryAsync(flat_hidden->data(), 0, flat_hidden->nbytes(),
+                                     runtime.stream());
+        std::fprintf(stderr, "CMPZERO ratio=%zu rows=%zu L=%zu\n", compress_ratio, rows, layer_idx);
+    }
+    if (std::getenv("INFINILM_DIAG_SLOTPROBE") != nullptr && compress_ratio == 4) {
+        static std::atomic<long> sp_no{0};
+        const long n = sp_no.fetch_add(1);
+        char sb[700]; int sm = 0;
+        sm += std::snprintf(sb+sm, sizeof(sb)-sm, "SLOTPROBE n=%ld L=%zu r=%zu rows=%zu slots=[", (long)n, layer_idx, compress_ratio, rows);
+        { auto hs = compress_slots->to(runtime, infinilm::runtime::Device{infinilm::runtime::Device::Type::kCpu});
+          const int32_t *sv = reinterpret_cast<const int32_t*>(hs->data());
+          for (size_t i=0;i<hs->numel() && i<12 && sm<(int)sizeof(sb)-32;++i) sm += std::snprintf(sb+sm, sizeof(sb)-sm, "%d,", (int)sv[i]); }
+        sm += std::snprintf(sb+sm, sizeof(sb)-sm, "] sbt=[");
+        { auto ht = state_block_table->to(runtime, infinilm::runtime::Device{infinilm::runtime::Device::Type::kCpu});
+          const int32_t *tv = reinterpret_cast<const int32_t*>(ht->data());
+          for (size_t i=0;i<ht->numel() && i<8 && sm<(int)sizeof(sb)-32;++i) sm += std::snprintf(sb+sm, sizeof(sb)-sm, "%d,", (int)tv[i]); }
+        sm += std::snprintf(sb+sm, sizeof(sb)-sm, "] sbt_shape=[");
+        for (size_t d=0; d<state_block_table->ndim(); ++d) sm += std::snprintf(sb+sm, sizeof(sb)-sm, "%s%zu", d?",":"", state_block_table->size(d));
+        sm += std::snprintf(sb+sm, sizeof(sb)-sm, "] state_cache=[");
+        for (size_t d=0; d<state_cache->ndim(); ++d) sm += std::snprintf(sb+sm, sizeof(sb)-sm, "%s%zu", d?",":"", state_cache->size(d));
+        sm += std::snprintf(sb+sm, sizeof(sb)-sm, "] hidden=[");
+        for (size_t d=0; d<flat_hidden->ndim(); ++d) sm += std::snprintf(sb+sm, sizeof(sb)-sm, "%s%zu", d?",":"", flat_hidden->size(d));
+        sm += std::snprintf(sb+sm, sizeof(sb)-sm, "] past=[");
+        { auto hp = metadata.past_sequence_lengths.value()->to(runtime, infinilm::runtime::Device{infinilm::runtime::Device::Type::kCpu});
+          const int32_t *pv = reinterpret_cast<const int32_t*>(hp->data());
+          for (size_t i=0;i<hp->numel() && i<6 && sm<(int)sizeof(sb)-32;++i) sm += std::snprintf(sb+sm, sizeof(sb)-sm, "%d,", (int)pv[i]); }
+        sm += std::snprintf(sb+sm, sizeof(sb)-sm, "] iofs=[");
+        { auto ho = metadata.input_offsets.value()->to(runtime, infinilm::runtime::Device{infinilm::runtime::Device::Type::kCpu});
+          const int32_t *ov = reinterpret_cast<const int32_t*>(ho->data());
+          for (size_t i=0;i<ho->numel() && i<6 && sm<(int)sizeof(sb)-32;++i) sm += std::snprintf(sb+sm, sizeof(sb)-sm, "%d,", (int)ov[i]); }
+        sm += std::snprintf(sb+sm, sizeof(sb)-sm, "]\n");
+        std::fwrite(sb,1,(size_t)sm,stderr); std::fflush(stderr);
+    }
+    // NOTE: `skip_compressed_scatter` gates ONLY the ScatterNdUpdate below.
+    // The Compressor itself must run on EVERY forward: it reads the in-flight
+    // partial group from stateCache (headHolderSeqCnt/tailHolderSeqCnt in
+    // compressor_tools.h:234-260), accumulates the new tokens and writes it
+    // back. Skipping a step would drop that partial group. The `+batchSize`
+    // rows of the tiling formula exist exactly to hold that partial group.
+    // DIAG: dump every pointer/dtype/dim the vendor kernel sees, so an
+    // out-of-range address can be traced to a specific argument.
+    if (std::getenv("INFINILM_DIAG_CMPARGS") != nullptr) {
+        auto dump = [&](const char *name, const infinilm::runtime::Tensor &t) {
+            std::fprintf(stderr, "CMPARG %s ptr=%p dt=%d dims=", name,
+                         (const void *)t->data(), (int)t->dtype());
+            for (size_t d = 0; d < t->ndim(); ++d) std::fprintf(stderr, "%s%zu", d ? "," : "", t->size(d));
+            if (t->ndim() == 0) std::fprintf(stderr, "-");
+            std::fprintf(stderr, "\n");
+        };
+        dump("cmp_kv", compressed_kv);
+        dump("state_cache", state_cache);
+        dump("x(hidden)", flat_hidden);
+        dump("sin", compress_sin->contiguous(runtime)->view({compress_sin->numel() / rope->rotary_dim(), rope->rotary_dim()})->narrow({{0, 0, rows}}));
+        dump("sbt", state_block_table);
+        dump("cu_seqlens", *metadata.input_offsets);
+        dump("start_pos", *metadata.past_sequence_lengths);
+        std::fprintf(stderr, "CMPARG rows=%zu past=", rows);
+        { auto hp = metadata.past_sequence_lengths.value()->to(runtime, infinilm::runtime::Device{
+              infinilm::runtime::Device::Type::kCpu});
+          const int32_t *v = reinterpret_cast<const int32_t *>(hp->data());
+          for (size_t i = 0; i < hp->numel(); ++i) std::fprintf(stderr, "%s%d", i ? "," : "", v[i]); }
+        std::fprintf(stderr, " iofs=");
+        { auto ho = metadata.input_offsets.value()->to(runtime, infinilm::runtime::Device{
+              infinilm::runtime::Device::Type::kCpu});
+          const int32_t *v = reinterpret_cast<const int32_t *>(ho->data());
+          for (size_t i = 0; i < ho->numel(); ++i) std::fprintf(stderr, "%s%d", i ? "," : "", v[i]); }
+        std::fprintf(stderr, "\n");
+        std::fflush(stderr);
+    }
+    // DIAG BISECT: swap one argument at a time with an independent buffer of the
+    // same shape so the crashing argument is identified by elimination.
+    auto cmp_bisect_isolate = [&](const char *which,
+                                  const infinilm::runtime::Tensor &t)
+        -> infinilm::runtime::Tensor {
+        // Freshly allocated, un-initialised device buffer of identical shape.
+        auto fresh = infinilm::runtime::Tensor::empty(runtime, t->shape(), t->dtype());
+        return fresh;
+    };
+    auto cmp_arg_state = state_cache;
+    auto cmp_arg_out = compressed_kv;
+    const bool bisect_state = std::getenv("INFINILM_DIAG_BISECT_STATE") != nullptr;
+    const bool bisect_out = std::getenv("INFINILM_DIAG_BISECT_OUT") != nullptr;
+    if (bisect_state) cmp_arg_state = cmp_bisect_isolate("state", state_cache);
+    if (bisect_out) cmp_arg_out = cmp_bisect_isolate("out", compressed_kv);
+    if ((bisect_state || bisect_out) && compress_ratio == 4 && layer_idx == 2) {
+        std::fprintf(stderr, "BISECT state_iso=%d out_iso=%d rows=%zu\\n",
+                     (int)bisect_state, (int)bisect_out, rows);
+        std::fflush(stderr);
+    }
+    if (std::getenv("INFINILM_DIAG_SKIP_CMP") == nullptr)
     infinilm::execution::submit<infini::ops::Compressor>(
         runtime, infini::ops::Compressor::DefaultConfig(runtime.device().type()),
-        compressed_kv, state_cache, flat_hidden, compressor_wkv,
+        cmp_arg_out, cmp_arg_state, flat_hidden, compressor_wkv,
         compressor_wgate, compressor_ape, compressor_norm,
         compress_sin->contiguous(runtime)->view({compress_sin->numel() / rope->rotary_dim(),
                                                  rope->rotary_dim()})
@@ -1074,6 +1687,37 @@ infinilm::runtime::Tensor compressed_sparse_shared_kv_attention(
         static_cast<int64_t>(rope->rotary_dim()),
         static_cast<int64_t>(compress_ratio), static_cast<int64_t>(coff),
         1e-6, int64_t{2}, int64_t{1});
+    v4_checkpoint("Compressor", layer_idx, compress_ratio, rows, forward_context);
+    // DIAG(compress): INSTANTIATE the failing call without executing it.
+    // ScatterNdUpdateV2 on compress_slots ({rows,2} int32 token-relative group
+    // indices) faults with ACL 507015 on the very first call. Reproduce with
+    // zero side effects so the exact shape/pointer combination is visible.
+    if (std::getenv("INFINILM_DIAG_SETADDR_COMPRESS") != nullptr) {
+        try {
+            infini::ops::Tensor v = infinilm::execution::detail::view(cmp_kv);
+            infini::ops::Tensor i = infinilm::execution::detail::view(compress_slots);
+            infini::ops::Tensor u = infinilm::execution::detail::view(compressed_kv);
+            std::fprintf(stderr,
+                "COMPRESS_PTRS layer=%zu ratio=%zu cmp_kv=%p compress_slots=%p ckv=%p ckv_delta=%lld\n",
+                layer_idx, compress_ratio, (void*)cmp_kv->data(), (void*)compress_slots->data(),
+                (void*)compressed_kv->data(),
+                (long long)((const char*)compressed_kv->data() - (const char*)cmp_kv->data()));
+            auto inst = infini::ops::ScatterNdUpdateV2::Make(
+                infini::ops::ScatterNdUpdateV2::DefaultConfig(runtime.device().type()), v, i, u);
+            std::fprintf(stderr,
+                "COMPRESS_INSTANTIATE ok: ratio=%zu rows=%zu var=[%zu,%zu] idx=[%zu,%zu] upd=[%zu,%zu]\n",
+                compress_ratio, rows, cmp_kv->size(0), cmp_kv->size(1),
+                compress_slots->size(0), compress_slots->size(1),
+                compressed_kv->size(0), compressed_kv->size(1));
+            if (inst && std::getenv("INFINILM_DIAG_SETADDR_CALL") != nullptr) {
+                inst->operator()(v, i, u);
+                std::fprintf(stderr, "COMPRESS_CALL returned\n");
+            }
+        } catch (const std::exception &e) {
+            std::fprintf(stderr, "COMPRESS_INSTANTIATE threw: %s\n", e.what());
+        }
+        std::fflush(stderr);
+    }
     // Drop vendor sentinel rows (-1 block id) before scattering: a raw
     // ScatterNdUpdateV2 would translate them into out-of-cache device writes.
     auto cmp_slot_filter = skip_compressed_scatter
@@ -1085,9 +1729,11 @@ infinilm::runtime::Tensor compressed_sparse_shared_kv_attention(
                                ? compressed_kv
                                : gather_compressed_updates(
                                      runtime, compressed_kv, cmp_slot_filter.source_rows);
+        v4_checkpoint("PreScatter", layer_idx, compress_ratio, rows, forward_context);
         infinilm::execution::submit<infini::ops::ScatterNdUpdateV2>(
             runtime, infini::ops::ScatterNdUpdateV2::DefaultConfig(runtime.device().type()),
             cmp_kv, cmp_slot_filter.slots, cmp_updates);
+        v4_checkpoint("PostScatter", layer_idx, compress_ratio, rows, forward_context);
     }
 
     auto empty_i32 = infinilm::runtime::Tensor::empty(
@@ -1206,7 +1852,7 @@ infinilm::runtime::Tensor compressed_sparse_shared_kv_attention(
         }
         auto indexer_kv = infinilm::runtime::Tensor::empty(
             runtime, {rows, indexer_head_dim}, query->dtype());
-        if (!skip_compressed_scatter)
+        if (!skip_compressed_scatter && std::getenv("INFINILM_DIAG_SKIP_CMP") == nullptr)
         infinilm::execution::submit<infini::ops::Compressor>(
             runtime, infini::ops::Compressor::DefaultConfig(runtime.device().type()),
             indexer_kv, indexer_state_cache, flat_hidden, indexer_wkv,
@@ -1255,6 +1901,22 @@ infinilm::runtime::Tensor compressed_sparse_shared_kv_attention(
         infinilm::execution::submit<infini::ops::Cast>(
             runtime, infini::ops::Cast::DefaultConfig(runtime.device().type()),
             indexer_key_scale_f32, indexer_key_scale_f16);
+        if (std::getenv("INFINILM_DIAG_SETADDR_COMPRESS") != nullptr) {
+            std::fprintf(stderr,
+                "IDX_PTRS layer=%zu key_lo=%p key_row=%p scale_row=%p upd_key=%p upd_scale=%p\n",
+                layer_idx, (void*)indexer_key_cache->data(),
+                (void*)indexer_key_cache->narrow({{0, 0, 1}})->data(),
+                (void*)indexer_scale_cache->narrow({{0, 0, 1}})->data(),
+                (void*)indexer_key_i8->data(), (void*)indexer_key_scale_f16->data());
+            std::fprintf(stderr,
+                "IDX_INSTANTIATE ratio=%zu rows=%zu key=[%zu,%zu,%zu,%zu] scale=[%zu,%zu,%zu] slots=[%zu,%zu]\n",
+                compress_ratio, rows,
+                indexer_key_cache->size(0), indexer_key_cache->size(1),
+                indexer_key_cache->size(2), indexer_key_cache->size(3),
+                indexer_scale_cache->size(0), indexer_scale_cache->size(1), indexer_scale_cache->size(2),
+                compress_slots->size(0), compress_slots->size(1));
+            std::fflush(stderr);
+        }
         if (!skip_compressed_scatter && cmp_slot_filter.slots)
         {
             auto key_updates = cmp_slot_filter.source_rows.empty()
@@ -1428,6 +2090,51 @@ infinilm::runtime::Tensor compressed_sparse_shared_kv_attention(
         sas_state->ready = true;
     }
     auto sas_metadata = sas_state->tensor;
+    if (std::getenv("INFINILM_DIAG_SASDUMP") != nullptr) {
+        try {
+            auto h_sas = sas_state->tensor->to(runtime, infinilm::runtime::Device{
+                infinilm::runtime::Device::Type::kCpu});
+            const int32_t *sa = reinterpret_cast<const int32_t*>(h_sas->data());
+            std::string s; char b[32];
+            std::snprintf(b, sizeof b, "SASV L=%zu r=%zu sas=", layer_idx, compress_ratio); s += b;
+            for (size_t i = 0; i < h_sas->numel() && i < 48; ++i) {
+                std::snprintf(b, sizeof b, "%d,", (int)sa[i]); s += b;
+            }
+            std::fprintf(stderr, "%s\n", s.c_str());
+        } catch (const std::exception &e) { std::fprintf(stderr, "SASV threw %s\n", e.what()); }
+        std::fflush(stderr);
+    }
+    if (std::getenv("INFINILM_DIAG_SMDUMP") != nullptr) {
+        try {
+            auto h_slots = compress_slots->to(runtime, infinilm::runtime::Device{
+                infinilm::runtime::Device::Type::kCpu});
+            auto h_sas = sas_state->tensor->to(runtime, infinilm::runtime::Device{
+                infinilm::runtime::Device::Type::kCpu});
+            auto h_sin = compress_sin->to(runtime, infinilm::runtime::Device{
+                infinilm::runtime::Device::Type::kCpu});
+            const int32_t *sl = reinterpret_cast<const int32_t*>(h_slots->data());
+            const int32_t *sa = reinterpret_cast<const int32_t*>(h_sas->data());
+            const float *sn = reinterpret_cast<const float*>(h_sin->data());
+            std::string s;
+            char b[256];
+            std::snprintf(b, sizeof b, "SMDUMP L=%zu r=%zu rows=%zu skip=%d slots=",
+                layer_idx, compress_ratio, rows, (int)skip_compressed_scatter);
+            s += b;
+            for (size_t i = 0; i < h_slots->numel(); ++i) {
+                std::snprintf(b, sizeof b, "%d,", (int)sl[i]); s += b;
+            }
+            s += " sin0=";
+            std::snprintf(b, sizeof b, "%.5f", h_sin->numel() ? sn[0] : 0.0f); s += b;
+            s += " sas=";
+            for (size_t i = 0; i < h_sas->numel() && i < 24; ++i) {
+                std::snprintf(b, sizeof b, "%d,", (int)sa[i]); s += b;
+            }
+            std::fprintf(stderr, "%s\n", s.c_str());
+        } catch (const std::exception &e) {
+            std::fprintf(stderr, "SMDUMP threw %s\n", e.what());
+        }
+        std::fflush(stderr);
+    }
 
     auto output = infinilm::runtime::Tensor::empty(
         runtime, query->shape(), query->dtype());
@@ -1442,6 +2149,7 @@ infinilm::runtime::Tensor compressed_sparse_shared_kv_attention(
         static_cast<int64_t>(ori_kv->stride(0)),
         static_cast<int64_t>(cmp_kv->stride(0)), kOriWinLeft, int64_t{0},
         std::string{"TND"}, std::string{"PA_ND"}, false);
+    v4_checkpoint("SparseAttnSharedkv", layer_idx, compress_ratio, rows, forward_context);
     INFINILM_TRACE_OP(MultiheadAttentionVarlen, output);
     return output;
 }
@@ -1493,11 +2201,37 @@ hc_pre(infinilm::runtime::Runtime &runtime,
             comb, 0.0, comb);
         return {y, post, comb};
     }
+    if (std::getenv("INFINILM_DIAG_HCSHAPE") != nullptr) {
+        const size_t m = x->numel() / (stream_input ? static_cast<size_t>(hc_mult) * d : d);
+        const size_t hcm = static_cast<size_t>(hc_mult);
+        hc_diag_validate("pre.x", x, stream_input ? 4 : 3, batch, seq,
+                         stream_input ? hcm : 0, d, 0);
+        hc_diag_validate("pre.y", y, stream_input ? 3 : 3, batch, seq, d, 0, 0);
+        hc_diag_validate("pre.post", post, 3, batch, seq, hcm, 0, 0);
+        hc_diag_validate("pre.comb", comb, 4, batch, seq, hcm, hcm, 0);
+        hc_diag_validate("pre.fn", hc_fn, 2, 24, 4 * d, 0, 0, 0);
+        hc_diag_validate("pre.scale", hc_scale, 1, 3, 0, 0, 0, 0);
+        hc_diag_validate("pre.base", hc_base, 1, 24, 0, 0, 0, 0);
+        std::fprintf(stderr, "HCSHAPE pre.m=%zu d=%zu sink=%ld\n", m, d, (long)sinkhorn_iters);
+        std::fflush(stderr);
+    }
     infinilm::execution::submit<infini::ops::HcPre>(
         runtime, infini::ops::HcPre::DefaultConfig(runtime.device().type()),
         y, post, comb, x, hc_fn, hc_scale, hc_base, hc_mult, sinkhorn_iters, norm_eps, hc_eps);
+    if (std::getenv("INFINILM_V4_HC_FALLBACK") == nullptr
+        && std::getenv("INFINILM_DIAG_HCPRE") != nullptr) {
+        static std::atomic<long> hcpre_no{0};
+        char hb[256];
+        int hm = std::snprintf(hb, sizeof hb, "HCPRE n=%ld x=", hcpre_no.fetch_add(1));
+        for (size_t d = 0; d < x->ndim(); ++d) hm += std::snprintf(hb + hm, sizeof hb - hm, "%s%zu", d ? "," : "", x->size(d));
+        hm += std::snprintf(hb + hm, sizeof hb - hm, " y=");
+        for (size_t d = 0; d < y->ndim(); ++d) hm += std::snprintf(hb + hm, sizeof hb - hm, "%s%zu", d ? "," : "", y->size(d));
+        hm += std::snprintf(hb + hm, sizeof hb - hm, "\n");
+        std::fwrite(hb, 1, (size_t)hm, stderr); std::fflush(stderr);
+    }
     return {y, post, comb};
 }
+
 
 infinilm::runtime::Tensor hc_post(infinilm::runtime::Runtime &runtime,
                                   const infinilm::runtime::Tensor &x,
@@ -1514,9 +2248,27 @@ infinilm::runtime::Tensor hc_post(infinilm::runtime::Runtime &runtime,
             residual, broadcast, out);
         return out;
     }
+    if (std::getenv("INFINILM_DIAG_HCSHAPE") != nullptr) {
+        const size_t b = residual->size(0), sq = residual->size(1), dd = residual->size(3);
+        hc_diag_validate("post.x", x, 3, b, sq, dd, 0, 0);
+        hc_diag_validate("post.res", residual, 4, b, sq, 4, dd, 0);
+        hc_diag_validate("post.out", out, 4, b, sq, 4, dd, 0);
+        hc_diag_validate("post.post", post, 3, b, sq, 4, 0, 0);
+        hc_diag_validate("post.comb", comb, 4, b, sq, 4, 4, 0);
+        std::fprintf(stderr, "HCSHAPE post.m=%zu d=%zu\n", x->numel() / (dd ? dd : 1), dd);
+        std::fflush(stderr);
+    }
     infinilm::execution::submit<infini::ops::HcPost>(
         runtime, infini::ops::HcPost::DefaultConfig(runtime.device().type()),
         out, x, residual, post, comb);
+    if (std::getenv("INFINILM_DIAG_HCPOST") != nullptr) {
+        static std::atomic<long> hcp_no{0};
+        std::fprintf(stderr, "HCPOST n=%ld xndim=%zu x=[%zu,%zu,%zu] res=[%zu,%zu,%zu,%zu] \n",
+                     hcp_no.fetch_add(1), x->ndim(),
+                     x->size(0), x->size(1), x->size(2),
+                     residual->size(0), residual->size(1), residual->size(2), residual->size(3));
+        std::fflush(stderr);
+    }
     return out;
 }
 
@@ -1569,9 +2321,15 @@ DeepseekV4MLA::DeepseekV4MLA(infinilm::runtime::Runtime &runtime,
     const size_t head_dim = config->get<size_t>("head_dim");
     const size_t o_groups = config->get<size_t>("o_groups");
     const size_t o_lora = config->get<size_t>("o_lora_rank");
-    if (rank_info.tp_size <= 0 || heads % static_cast<size_t>(rank_info.tp_size) != 0
-        || o_groups % static_cast<size_t>(rank_info.tp_size) != 0) {
-        throw std::invalid_argument("DeepseekV4 MLA heads and output groups must divide TP size");
+    // wo_a is a ColumnParallelLinear whose output rows are o_groups * o_lora
+    // (the checkpoint stores it as [o_groups * o_lora, local_heads * head_dim]).
+    // Only that combined width has to be shardable across TP; o_groups itself is
+    // a grouping factor of the latent output and does not have to divide TP.
+    // (TP=16 with o_groups=8, o_lora=1024 -> 8192 rows -> 512 rows per rank.)
+    const size_t tp = static_cast<size_t>(rank_info.tp_size);
+    if (rank_info.tp_size <= 0 || heads % tp != 0
+        || (o_groups * o_lora) % tp != 0) {
+        throw std::invalid_argument("DeepseekV4 MLA heads and o_groups*o_lora_rank must divide TP size");
     }
     const size_t local_heads = heads / static_cast<size_t>(rank_info.tp_size);
     const auto &config_json = config->get_config_json();
@@ -1585,8 +2343,17 @@ DeepseekV4MLA::DeepseekV4MLA(infinilm::runtime::Runtime &runtime,
         rank_info.tp_rank, rank_info.tp_size, static_cast<int>(heads)));
     wkv_ = bind_child("wkv", std::make_shared<infinilm::layers::linear::ReplicatedLinear>(runtime, hidden, head_dim, q, false, dtype));
     kv_norm_ = bind_child("kv_norm", std::make_shared<infinilm::layers::RMSNorm>(runtime, head_dim, config->get<double>("rms_norm_eps"), infinilm::runtime::DataType::kFloat32));
-    wo_a_ = bind_child("wo_a", std::make_shared<infinilm::layers::linear::ColumnParallelLinear>(
-        runtime, local_heads * head_dim, o_groups * o_lora, dense_quant(), false, dtype,
+    // wo_a maps the attention output block (local_heads * head_dim here, which at the
+    // reference tp_size of 8 covers the checkpoint's o_groups * head_dim = 4096 wide
+    // input) onto the latent o_groups * o_lora space. When tp_size splits heads finer
+    // than the checkpoint grouping, forward() gathers every rank's head block into the
+    // full 4096-wide activation and only this rank's o_groups * o_lora / tp rows of the
+    // checkpoint are loaded.
+    tp_rank_ = static_cast<size_t>(rank_info.tp_rank);
+    tp_size_ = static_cast<size_t>(rank_info.tp_size);
+    tp_comm_ = rank_info.comm;
+    wo_a_ = bind_child("wo_a", std::make_shared<infinilm::nn::WoALinear>(
+        runtime, o_groups * head_dim, o_groups * o_lora, dense_quant(), false, dtype,
         rank_info.tp_rank, rank_info.tp_size));
     wo_b_ = bind_child("wo_b", std::make_shared<infinilm::layers::linear::RowParallelLinear>(
         runtime, o_groups * o_lora, hidden, dense_quant(), false, dtype,
@@ -1598,7 +2365,9 @@ DeepseekV4MLA::DeepseekV4MLA(infinilm::runtime::Runtime &runtime,
         compressor_ape_ = infinilm::weights::Weight(runtime, {compress_ratio_, compressed_rank}, infinilm::runtime::DataType::kFloat32);
         compressor_wkv_ = infinilm::weights::Weight(runtime, {compressed_rank, hidden}, dtype);
         compressor_wgate_ = infinilm::weights::Weight(runtime, {compressed_rank, hidden}, dtype);
-        compressor_norm_ = infinilm::weights::Weight(runtime, {head_dim}, dtype);
+        // Vendor Compressor kernel accepts normWeight only as FP32.
+        compressor_norm_ = infinilm::weights::Weight(
+            runtime, {head_dim}, infinilm::runtime::DataType::kFloat32);
         bind_weight("compressor.ape", compressor_ape_);
         bind_weight("compressor.wkv.weight", compressor_wkv_);
         bind_weight("compressor.wgate.weight", compressor_wgate_);
@@ -1613,7 +2382,11 @@ DeepseekV4MLA::DeepseekV4MLA(infinilm::runtime::Runtime &runtime,
             indexer_ape_ = infinilm::weights::Weight(runtime, {compress_ratio_, q_lora / indexer_coff}, infinilm::runtime::DataType::kFloat32);
             indexer_wkv_ = infinilm::weights::Weight(runtime, {q_lora / indexer_coff, hidden}, dtype);
             indexer_wgate_ = infinilm::weights::Weight(runtime, {q_lora / indexer_coff, hidden}, dtype);
-            indexer_norm_ = infinilm::weights::Weight(runtime, {indexer_head_dim_}, dtype);
+            // Vendor Compressor accepts normWeight only as FP32; the
+            // checkpoint stores indexer.compressor.norm.weight as F32 [128].
+            indexer_norm_ = infinilm::weights::Weight(
+                runtime, {indexer_head_dim_},
+                infinilm::runtime::DataType::kFloat32);
             bind_weight("indexer.compressor.ape", indexer_ape_);
             bind_weight("indexer.compressor.wkv.weight", indexer_wkv_);
             bind_weight("indexer.compressor.wgate.weight", indexer_wgate_);
@@ -1793,7 +2566,7 @@ infinilm::runtime::Tensor DeepseekV4MLA::forward(const infinilm::runtime::Tensor
                     runtime, hidden_flat)->view({seq, indexer_heads_});
             }
             attn_out = compressed_sparse_shared_kv_attention(
-                runtime, q_rope, k_rope, hidden, indexer_query,
+                runtime, q_rope, k_rope, hidden, pos, indexer_query,
                 indexer_weights, layer_idx_, local_heads_, head_dim_,
                 compress_ratio_, indexer_heads_, indexer_head_dim_,
                 index_topk_, sinks,
@@ -1840,7 +2613,85 @@ infinilm::runtime::Tensor DeepseekV4MLA::forward(const infinilm::runtime::Tensor
     }
     const size_t rows = attn_out->numel() / (local_heads_ * head_dim_);
     auto attn_flat = attn_out->view({rows, local_heads_ * head_dim_});
-    auto projected = wo_a_->forward(runtime, attn_flat);
+    auto projected = [&]() {
+        // Reference layout (tp_size == o_groups): the local head block is already the
+        // checkpoint's full 4096-wide attention output, so the rows shard directly.
+        if (tp_size_ == local_heads_) {
+            return wo_a_->forward(runtime, attn_flat);
+        }
+        // Finer TP split (tp_size_ > o_groups_): wo_a consumes the whole
+        // o_groups * head_dim = 4096 wide activation while only its rows are sharded.
+        // The checkpoint groups the attention heads into o_groups buckets of
+        // o_groups * head_dim / o_groups = full_width / o_groups elements; this TP
+        // split assigns tp_size_ / o_groups_ consecutive ranks to one bucket, so a
+        // rank only needs the concatenation of its own bucket, not all ranks.
+        const size_t local_width = local_heads_ * head_dim_;
+        const size_t full_width = o_groups_ * head_dim_;
+        if (o_groups_ == 0 || tp_size_ % o_groups_ != 0
+            || (tp_size_ / o_groups_) * local_width != full_width) {
+            throw std::invalid_argument(
+                "DeepseekV4 wo_a bucket geometry (tp / o_groups * local_heads * head_dim) must equal o_groups * head_dim");
+        }
+        const size_t ranks_per_group = tp_size_ / o_groups_;
+        const size_t group = tp_rank_ / ranks_per_group;
+        static const bool woa_time = (std::getenv("INFINILM_DIAG_WOATIME") != nullptr);
+        const auto t_alloc0 = std::chrono::steady_clock::now();
+        auto gathered = infinilm::runtime::Tensor::empty(
+            runtime, {tp_size_, rows, local_width}, attn_flat->dtype());
+        const auto t_alloc1 = std::chrono::steady_clock::now();
+        auto attn_contig = attn_flat->contiguous(runtime);
+        const auto t_contig1 = std::chrono::steady_clock::now();
+        infinilm::engine::distributed::allgather_(
+            runtime, gathered->view({tp_size_ * rows * local_width}),
+            attn_contig->view({rows * local_width}), tp_comm_);
+        if (woa_time) {
+            const auto t_gather1 = std::chrono::steady_clock::now();
+            auto ms = [](auto a, auto b) {
+                return std::chrono::duration<double, std::milli>(b - a).count();
+            };
+            std::fprintf(stderr,
+                "[WOATIME] L%d rank%d rows=%zu alloc=%.2fms contig=%.2fms gather=%.2fms bytes=%zu\n",
+                (int)layer_idx_, (int)tp_rank_, rows,
+                ms(t_alloc0, t_alloc1), ms(t_alloc1, t_contig1), ms(t_contig1, t_gather1),
+                (size_t)(tp_size_ * rows * local_width * sizeof(short)));
+            std::fflush(stderr);
+        }
+        // Interleave this rank's own bucket into the checkpoint's contiguous
+        // [rows, full_width] layout. Copy goes through aclnnInplaceCopy for strided
+        // views, whose workspace scales with the element count it moves, so the
+        // copy is issued in row batches to keep any single workspace allocation
+        // small (~tens of MB instead of >1 GB).
+        auto full = infinilm::runtime::Tensor::empty(
+            runtime, {rows, full_width}, attn_flat->dtype());
+        constexpr size_t kCopyRows = 128;
+        for (size_t row0 = 0; row0 < rows; row0 += kCopyRows) {
+            const size_t nrows = std::min(kCopyRows, rows - row0);
+            for (size_t j = 0; j < ranks_per_group; ++j) {
+                auto chunk = gathered->narrow({
+                                  {0, group * ranks_per_group + j, 1},
+                                  {1, row0, nrows}})
+                                 ->view({nrows, local_width});
+                auto dst = full->narrow({{0, row0, nrows}, {1, j * local_width, local_width}});
+                infinilm::execution::submit<infini::ops::Copy>(
+                    runtime, infini::ops::Copy::DefaultConfig(runtime.device().type()),
+                    chunk, false, dst);
+            }
+        }
+        // The attention output may be materialised in a wider dtype than the
+        // MLA input (Float32). wo_a is a BF16 projection whose loader interprets
+        // the last dim by element count, so hand it a BF16 copy of this rank's
+        // 4096-wide activation instead of the widened buffer.
+        const auto wo_a_dtype = wo_a_->dtype();
+        if (full->dtype() != wo_a_dtype) {
+            auto cast_out = infinilm::runtime::Tensor::empty(
+                runtime, full->shape(), wo_a_dtype);
+            infinilm::execution::submit<infini::ops::Cast>(
+                runtime, infini::ops::Cast::DefaultConfig(runtime.device().type()),
+                full, cast_out);
+            return wo_a_->forward(runtime, cast_out);
+        }
+        return wo_a_->forward(runtime, full);
+    }();
     auto output = wo_b_->forward(runtime, projected);
     if (layer_idx_ == 0) {
         v4_debug_stats(runtime, output, "layer0.attn_projected");
@@ -2084,6 +2935,23 @@ DeepseekV4MoE::DeepseekV4MoE(
             "shared_experts", std::make_shared<DeepseekV4Expert>(
                 shared_expert_bank_, 0, shared_config, rank_info));
     }
+    if (std::getenv("INFINILM_DIAG_MOECHILD")) {
+        std::fprintf(stderr, "MOECHILD L=%zu children(n=%zu):",
+                     layer_idx_, children().size());
+        for (const auto &kv : children()) {
+            std::fprintf(stderr, " %s", kv.first.c_str());
+        }
+        std::fprintf(stderr, "\n");
+        std::fprintf(stderr, "MOECHILD L=%zu gate_ptr=%d gate_in_children=%d\n",
+                     layer_idx_, gate_ ? 1 : 0,
+                     children().count("gate") ? 1 : 0);
+        auto lc = loading_children();
+        std::fprintf(stderr, "MOECHILD L=%zu loading_children(n=%zu) same_as_gate=%d\n",
+                     layer_idx_, lc.size(),
+                     (std::find(lc.begin(), lc.end(),
+                                std::static_pointer_cast<infinilm::weights::ModelWeights>(gate_))
+                      != lc.end()) ? 1 : 0);
+    }
 }
 
 infinilm::runtime::Tensor DeepseekV4MoE::forward(
@@ -2101,7 +2969,46 @@ infinilm::runtime::Tensor DeepseekV4MoE::forward(
     const size_t tokens = hidden_states->numel() / hidden_size_;
     auto flat = hidden_states->view({tokens, hidden_size_});
     auto flat_mutable = flat;
+    const bool ms_dbg = std::getenv("INFINILM_DIAG_MOESTAGE") != nullptr;
+    auto moe_mark = [&](const char *name) {
+        if (!ms_dbg) return;
+        std::fprintf(stderr, "MOESTAGE L=%zu tok=%zu %s\n",
+                     layer_idx_, tokens, name);
+        std::fflush(stderr);
+    };
+    moe_mark("begin");
+    if (const char *gatedbg = std::getenv("INFINILM_DIAG_GATE")) {
+        if (gatedbg[0] == '1') {
+            const auto &hs = hidden_states->shape();
+            const auto &fs = flat->shape();
+            const auto &fst = flat->strides();
+            std::fprintf(stderr, "GATEDBG L=%zu hs_ndim=%zu hs=[",
+                         layer_idx_, hs.size());
+            for (size_t i = 0; i < hs.size(); ++i) {
+                std::fprintf(stderr, "%s%lld", i ? "," : "", (long long)hs[i]);
+            }
+            std::fprintf(stderr, "] flat=[");
+            for (size_t i = 0; i < fs.size(); ++i) {
+                std::fprintf(stderr, "%s%lld", i ? "," : "", (long long)fs[i]);
+            }
+            std::fprintf(stderr, "] flatstride=[");
+            for (size_t i = 0; i < fst.size(); ++i) {
+                std::fprintf(stderr, "%s%lld", i ? "," : "", (long long)fst[i]);
+            }
+            std::fprintf(stderr, "] tokens=%zu\n", tokens);
+        }
+    }
     auto logits = gate_->forward(runtime, flat_mutable);
+    moe_mark("gate_done");
+    if (std::getenv("INFINILM_DIAG_GATESTAGE")) {
+        const auto &ls = logits->shape();
+        std::fprintf(stderr, "GATESTAGE L=%zu logits_ok=1 logits=[", layer_idx_);
+        for (size_t i = 0; i < ls.size(); ++i) {
+            std::fprintf(stderr, "%s%lld", i ? "," : "", (long long)ls[i]);
+        }
+        std::fprintf(stderr, "]\n");
+        std::fprintf(stderr, "GATESTAGE L=%zu stage=logits_done\n", layer_idx_);
+    }
 
     std::optional<infinilm::runtime::Tensor> route_bias;
     std::optional<infinilm::runtime::Tensor> route_input_ids;
@@ -2129,6 +3036,7 @@ infinilm::runtime::Tensor DeepseekV4MoE::forward(
         topk_weights, topk_ids, normalized_scores, logits, route_bias,
         route_input_ids, route_tid2eid, static_cast<int64_t>(topk_),
         routed_scaling_factor_);
+    moe_mark("gating_topk_done");
 
     const size_t expanded_tokens = tokens * topk_;
     auto expanded_x = infinilm::runtime::Tensor::empty(
@@ -2145,6 +3053,7 @@ infinilm::runtime::Tensor DeepseekV4MoE::forward(
                      runtime.device().type()),
         expanded_x, expanded_row_idx, expert_tokens_count_i32, input_scale,
         flat, topk_ids);
+    moe_mark("init_routing_done");
     auto expert_tokens_count = infinilm::runtime::Tensor::empty(
         runtime, {expert_count_}, infinilm::runtime::DataType::kInt64);
     infinilm::execution::submit<infini::ops::Cast>(
@@ -2159,6 +3068,7 @@ infinilm::runtime::Tensor DeepseekV4MoE::forward(
         std::optional<infinilm::runtime::DataType>{
             infinilm::runtime::DataType::kInt64},
         expert_token_ends);
+    moe_mark("cumsum_done");
 
     auto activated = infinilm::runtime::Tensor::empty(
         runtime, {expanded_tokens, local_intermediate_size_},
@@ -2175,6 +3085,7 @@ infinilm::runtime::Tensor DeepseekV4MoE::forward(
             static_cast<infinilm::runtime::Tensor>(expert_bank_->w13_bank_),
             static_cast<infinilm::runtime::Tensor>(expert_bank_->w13_scale_bank_),
             input_scale, expert_token_ends, swiglu_limit_);
+    moe_mark("grouped_w13_done");
     } else {
         auto gate_up = infinilm::runtime::Tensor::empty(
             runtime, {expanded_tokens, 2 * local_intermediate_size_},
@@ -2185,6 +3096,7 @@ infinilm::runtime::Tensor DeepseekV4MoE::forward(
             gate_up, expanded_x,
             static_cast<infinilm::runtime::Tensor>(expert_bank_->w13_bank_),
             std::nullopt, std::nullopt, expert_tokens_count, 1);
+    moe_mark("grouped_w2_done");
         infinilm::execution::submit<
             infini::ops::DeepseekV4MoeDequantSwigluQuant>(
             runtime, infini::ops::DeepseekV4MoeDequantSwigluQuant::DefaultConfig(
@@ -2217,16 +3129,30 @@ infinilm::runtime::Tensor DeepseekV4MoE::forward(
     infinilm::execution::submit<infini::ops::DeepseekV4MoeTokenUnpermute>(
         runtime, infini::ops::DeepseekV4MoeTokenUnpermute::DefaultConfig(runtime.device().type()),
         routed, expert_output, expanded_row_idx, combine_weights);
+    moe_mark("unpermute_done");
 
     if (!shared_experts_) {
         infinilm::engine::distributed::allreduce_(
             runtime, routed, routed, infinicclSum, communicator_);
+    moe_mark("allreduce_done");
         return routed->view(hidden_states->shape());
     }
 
     // Routed and shared experts both produce TP partial sums. Add locally,
     // then reduce once instead of sending two small messages per layer.
-    auto shared = shared_experts_->forward(runtime, hidden_states, false);
+    //
+    // `routed` is produced from the flattened 2-D activation
+    // [{tokens}, hidden_size], while the shared expert propagates the caller's
+    // rank verbatim. Feeding it the original 3-D hidden_states therefore
+    // yields [B, S, hidden] and makes the residual Add fail the ACL shape
+    // check ([tokens, hidden] vs [B, S, hidden]). Use the same flattened
+    // activation as the routed branch so both sides share one layout.
+    moe_mark("before_shared");
+    auto shared = shared_experts_->forward(runtime, flat, false);
+    moe_mark("shared_done");
+    if (shared->shape() != routed->shape()) {
+        shared = shared->view(routed->shape());
+    }
     auto combined = infinilm::runtime::Tensor::empty(
         runtime, routed->shape(), routed->dtype());
     infinilm::execution::submit<infini::ops::Add>(
@@ -2278,20 +3204,36 @@ infinilm::runtime::Tensor DeepseekV4DecoderLayer::forward(const infinilm::runtim
         && forward_context.attn_metadata.input_offsets.value()->size(0) <= 5) {
         hc_sinkhorn_iters = 20;
     }
+    const bool ls_dbg = std::getenv("INFINILM_DIAG_LAYERSTAGE") != nullptr;
+    auto stage_mark = [&](const char *name) {
+        if (!ls_dbg) return;
+        std::fprintf(stderr, "LSTAGE L=%zu %s sink=%lld\n",
+                     lstage_current_layer(), name, (long long)hc_sinkhorn_iters);
+        std::fflush(stderr);
+    };
+    stage_mark("begin");
     auto [attn_input, attn_post, attn_comb] = hc_pre(
         runtime, hidden_states, hc_attn_fn_, hc_attn_scale_, hc_attn_base_, 4,
         hc_sinkhorn_iters, 1e-6, 1e-6);
+    stage_mark("hc_pre_attn_done");
     auto [attn_packed, attn_scale] = rms_norm_dynamic_quant(
         runtime, attn_input, attn_norm_->weight(), attn_norm_->eps());
+    stage_mark("norm_done");
     auto attn_output = attn_->forward(
         positions, attn_input, forward_context, attn_packed, attn_scale);
+    stage_mark("attn_done");
     auto after_attn = hc_post(runtime, attn_output, hidden_states, attn_post, attn_comb);
+    stage_mark("hc_post_attn_done");
     auto [ffn_input, ffn_post, ffn_comb] = hc_pre(
         runtime, after_attn, hc_ffn_fn_, hc_ffn_scale_, hc_ffn_base_, 4,
         hc_sinkhorn_iters, 1e-6, 1e-6);
+    stage_mark("hc_pre_ffn_done");
     ffn_input = ffn_norm_->forward(runtime, ffn_input);
+    stage_mark("ffn_norm_done");
     auto ffn_output = ffn_->forward(runtime, ffn_input, input_ids, forward_context);
+    stage_mark("ffn_done");
     hidden_states = hc_post(runtime, ffn_output, after_attn, ffn_post, ffn_comb);
+    stage_mark("hc_post_ffn_done");
     residual = hidden_states;
     return hidden_states;
 }
@@ -2320,7 +3262,15 @@ DeepseekV4MTP::DeepseekV4MTP(infinilm::runtime::Runtime &runtime,
     hnorm_ = bind_child("hnorm", std::make_shared<infinilm::layers::RMSNorm>(runtime, hidden, eps, config->get_dtype()));
     e_proj_ = bind_child("e_proj", std::make_shared<infinilm::layers::linear::ReplicatedLinear>(runtime, hidden, hidden, dense_quant(), false, config->get_dtype()));
     h_proj_ = bind_child("h_proj", std::make_shared<infinilm::layers::linear::ReplicatedLinear>(runtime, hidden, hidden, dense_quant(), false, config->get_dtype()));
-    head_ = bind_child("head", std::make_shared<infinilm::layers::linear::ReplicatedLinear>(runtime, hidden, vocab, dense_quant(), false, config->get_dtype()));
+    tp_rank_ = static_cast<infinilm::runtime::Size>(rank_info.tp_rank);
+    tp_size_ = static_cast<infinilm::runtime::Size>(rank_info.tp_size);
+    if (vocab % tp_size_ != 0) {
+        throw std::invalid_argument(
+            "DeepseekV4 MTP head vocab must be divisible by tp size");
+    }
+    head_ = bind_child("head", std::make_shared<infinilm::layers::linear::ColumnParallelLinear>(
+        runtime, hidden, vocab, dense_quant(), false, config->get_dtype(),
+        tp_rank_, tp_size_));
     norm_ = bind_child("norm", std::make_shared<infinilm::layers::RMSNorm>(runtime, hidden, eps, config->get_dtype()));
     emb_ = bind_child("emb", std::make_shared<infinilm::layers::Embedding>(runtime, vocab, hidden, std::nullopt, config->get_dtype()));
     hc_attn_fn_ = infinilm::weights::Weight(runtime, {24, 16384}, infinilm::runtime::DataType::kFloat32);
@@ -2363,7 +3313,24 @@ infinilm::runtime::Tensor DeepseekV4MTP::forward(
             "DeepseekV4 MTP target hidden state must be rank 3 or 4");
     }
 
+    INFINILM_MTP_STAGE("01-enter", hidden_states);
+    if (std::getenv("INFINILM_DIAG_MTPENTRY") != nullptr) {
+        auto dump = [](const char *tag, const infinilm::runtime::Tensor &t) {
+            std::fprintf(stderr, "[MTPENTRY] %s ndim=%zu shape=[", tag, t ? t->ndim() : 0);
+            if (t) for (size_t i = 0; i < t->ndim(); ++i)
+                std::fprintf(stderr, "%s%lld", i ? "," : "", (long long)t->size(i));
+            std::fprintf(stderr, "] strides=[");
+            if (t) for (size_t i = 0; i < t->ndim(); ++i)
+                std::fprintf(stderr, "%s%lld", i ? "," : "", (long long)t->stride(i));
+            std::fprintf(stderr, "]\n");
+        };
+        dump("positions", positions);
+        dump("input_ids", input_ids);
+        dump("hidden_states", hidden_states);
+        std::fflush(stderr);
+    }
     auto embedded = emb_->forward(runtime, input_ids);
+    INFINILM_MTP_STAGE("02-embed", embedded);
     if (embedded->ndim() != 3 || embedded->shape().back() != hidden_size_) {
         throw std::invalid_argument("DeepseekV4 MTP embedding shape is invalid");
     }
@@ -2388,56 +3355,81 @@ infinilm::runtime::Tensor DeepseekV4MTP::forward(
         target_streams = hidden_states->view(
             {batch, seq, hc_mult_, hidden_size_});
     }
+    INFINILM_MTP_STAGE("03-target_streams", target_streams);
 
+    INFINILM_MTP_STAGE_NT("04-masked_empty");
     auto masked_embedding = infinilm::runtime::Tensor::empty(
         runtime, embedded->shape(), embedded->dtype());
+    INFINILM_MTP_STAGE("04b-masked_alloc", masked_embedding);
+    INFINILM_MTP_STAGE_NT("04c-copy_submit");
     infinilm::execution::submit<infini::ops::Copy>(
         runtime, infini::ops::Copy::DefaultConfig(runtime.device().type()),
         embedded, false, masked_embedding);
+    INFINILM_MTP_STAGE("05-copy_done", masked_embedding);
     infinilm::execution::submit<infini::ops::DeepseekV4MtpMaskEmbedding>(
         runtime,
         infini::ops::DeepseekV4MtpMaskEmbedding::DefaultConfig(
             runtime.device().type()),
         masked_embedding, positions);
+    INFINILM_MTP_STAGE("06-maskembed_done", masked_embedding);
     auto normalized_embedding = enorm_->forward(runtime, masked_embedding);
+    INFINILM_MTP_STAGE("07-enorm", normalized_embedding);
     auto embedding_projection = e_proj_->forward(runtime, normalized_embedding);
+    INFINILM_MTP_STAGE("08-eproj", embedding_projection);
     auto embedding_stream = embedding_projection->view(
         {batch, seq, 1, hidden_size_});
+    INFINILM_MTP_STAGE("09-embed_view", embedding_stream);
     auto expanded_embedding = v4_broadcast_materialized(
         runtime, embedding_stream,
         {static_cast<int64_t>(batch), static_cast<int64_t>(seq),
          static_cast<int64_t>(hc_mult_), static_cast<int64_t>(hidden_size_)});
 
+    INFINILM_MTP_STAGE("10-broadcast", expanded_embedding);
     auto flat_target = target_streams->view(
         {tokens * hc_mult_, hidden_size_});
+    INFINILM_MTP_STAGE("11-flat_target", flat_target);
     auto normalized_target = hnorm_->forward(runtime, flat_target);
+    INFINILM_MTP_STAGE("12-hnorm", normalized_target);
     auto target_projection = h_proj_->forward(runtime, normalized_target)
         ->view({batch, seq, hc_mult_, hidden_size_});
+    INFINILM_MTP_STAGE("13-hproj", target_projection);
     auto x = infinilm::runtime::Tensor::empty(
         runtime, target_projection->shape(), target_projection->dtype());
+    INFINILM_MTP_STAGE("14-x_empty", x);
     infinilm::execution::submit<infini::ops::Add>(
         runtime, infini::ops::Add::DefaultConfig(runtime.device().type()),
         expanded_embedding, target_projection, x);
 
+    INFINILM_MTP_STAGE("15-add_done", x);
     auto [attn_input, attn_post, attn_comb] = hc_pre(
         runtime, x, hc_attn_fn_, hc_attn_scale_, hc_attn_base_,
         static_cast<int64_t>(hc_mult_), 20, norm_eps_, hc_eps_);
+    INFINILM_MTP_STAGE("16-hcpre_attn", attn_input);
     auto [attn_packed, attn_scale] = rms_norm_dynamic_quant(
         runtime, attn_input, attn_norm_->weight(), attn_norm_->eps());
+    INFINILM_MTP_STAGE("17-quant", attn_packed);
     auto attn_output = attn_->forward(
         positions, attn_input, forward_context, attn_packed, attn_scale);
+    INFINILM_MTP_STAGE("18-attn", attn_output);
     auto after_attn = hc_post(
         runtime, attn_output, x, attn_post, attn_comb);
 
+    INFINILM_MTP_STAGE("19-hcpost_attn", after_attn);
     auto [ffn_input, ffn_post, ffn_comb] = hc_pre(
         runtime, after_attn, hc_ffn_fn_, hc_ffn_scale_, hc_ffn_base_,
         static_cast<int64_t>(hc_mult_), 20, norm_eps_, hc_eps_);
+    INFINILM_MTP_STAGE("20-hcpre_ffn", ffn_input);
     ffn_input = ffn_norm_->forward(runtime, ffn_input);
+    INFINILM_MTP_STAGE("21-ffnnorm", ffn_input);
     auto ffn_output = ffn_->forward(
         runtime, ffn_input, input_ids, forward_context);
+    INFINILM_MTP_STAGE("22-ffn", ffn_output);
     auto output = hc_post(
         runtime, ffn_output, after_attn, ffn_post, ffn_comb);
-    return output->view({batch, seq, hc_mult_ * hidden_size_});
+    INFINILM_MTP_STAGE("23-hcpost_ffn", output);
+    auto _mtp_flat = output->view({batch, seq, hc_mult_ * hidden_size_});
+    INFINILM_MTP_STAGE("24-view_done", _mtp_flat);
+    return _mtp_flat;
 }
 
 infinilm::runtime::Tensor DeepseekV4MTP::logits(
@@ -2458,11 +3450,60 @@ infinilm::runtime::Tensor DeepseekV4MTP::logits(
         streams = hidden_states->view(
             {shape[0], shape[1], hc_mult_, hidden_size_});
     }
+    INFINILM_MTP_STAGE("25-logits_streams", streams);
     auto compressed = apply_hc_head(
         runtime, streams, hc_head_fn_, hc_head_scale_, hc_head_base_,
         hc_head_rms_weight_, norm_eps_);
+    INFINILM_MTP_STAGE("26-hchead_done", compressed);
     auto normalized = norm_->forward(runtime, compressed);
-    return head_->forward(runtime, normalized);
+    INFINILM_MTP_STAGE("27-norm_done", normalized);
+    auto lg_input = normalized;
+    size_t lg_pad = 0;
+    const size_t lg_all_rows =
+        static_cast<size_t>(normalized->numel() / normalized->size(normalized->ndim() - 1));
+    {
+        if (lg_all_rows % 128 != 0) {
+            lg_pad = 128 - (lg_all_rows % 128);
+            auto lg_2d = normalized->ndim() == 2
+                ? normalized
+                : normalized->view({static_cast<infinilm::runtime::Size>(lg_all_rows),
+                                    static_cast<infinilm::runtime::Size>(normalized->size(normalized->ndim() - 1))});
+            auto lshape = lg_2d->shape();
+            lshape[0] = static_cast<infinilm::runtime::Size>(lg_all_rows + lg_pad);
+            auto lg_padded = infinilm::runtime::Tensor::empty(runtime, lshape, lg_2d->dtype());
+            infinilm::execution::submit<infini::ops::Copy>(
+                runtime, infini::ops::Copy::DefaultConfig(runtime.device().type()),
+                lg_2d, false,
+                lg_padded->narrow({{0, 0, static_cast<infinilm::runtime::Size>(lg_all_rows)}}));
+            // lg_padded is always the flat [all_rows + pad, width] layout: the
+            // Gemm only needs the row count aligned, so feed it that 2-D form
+            // directly. Re-using normalized->shape() here would rewrite dim 0
+            // (the *batch* dim of a [1, rows, width] tensor) and build
+            // [rows + pad, rows, width] instead of [1, rows + pad, width].
+            (void)normalized->ndim();
+            lg_input = lg_padded;
+        }
+        if (std::getenv("INFINI_GEMM_WS_DIAG") != nullptr) {
+            std::fprintf(stderr, "[MTPLMPAD] pad=%zu\n", lg_pad);
+            std::fflush(stderr);
+        }
+    }
+    ::infinilm::layers::linear::dense_probe_tag() = "MTPHEAD";
+    auto lg_padded_out = head_->forward(runtime, lg_input);
+    ::infinilm::layers::linear::dense_probe_tag() = "?";
+    // lg_padded_out is [all_rows + pad, vocab / tp]: head_ is column-parallel,
+    // so each rank owns one contiguous vocab shard. Keep only the real rows, then
+    // restore the [1, rows, vocab / tp] layout the caller gathers from. The
+    // gather lives in ForCausalLM::forward, which owns the TP communicator.
+    auto lg = lg_pad == 0
+        ? lg_padded_out
+        : lg_padded_out->narrow({{0, 0, static_cast<infinilm::runtime::Size>(lg_all_rows)}});
+    if (lg->ndim() == 2) {
+        lg = lg->view({1, static_cast<infinilm::runtime::Size>(lg_all_rows),
+                       lg->size(1)});
+    }
+    INFINILM_MTP_STAGE("28-head_done", lg);
+    return lg;
 }
 
 DeepseekV4Model::DeepseekV4Model(infinilm::runtime::Runtime &runtime,
@@ -2532,6 +3573,7 @@ infinilm::runtime::Tensor DeepseekV4Model::forward(
     v4_debug_stats(runtime, hidden_states, "embed");
     infinilm::runtime::Tensor residual;
     for (size_t layer_index = 0; layer_index < layers_.size(); ++layer_index) {
+        lstage_layer = layer_index;
         hidden_states = layers_[layer_index]->forward(
             positions, input_ids, hidden_states, residual, forward_context);
         v4_debug_stats(runtime, hidden_states,
@@ -2606,6 +3648,14 @@ infinilm::InfinilmModel::Output DeepseekV4ForCausalLM::forward(const Input &inpu
             state->ready = false;
         }
     }
+    // The compressor metadata depends on this forward's positions, not only on
+    // its row count: a decode step must recompute slots/sin instead of reusing
+    // the metadata of the previous forward.
+    for (auto &[ratio, state] : forward_context.deepseek_v4_compressor_metadata) {
+        if (state) {
+            state->force_refresh = true;
+        }
+    }
     for (auto &[key, state] : forward_context.deepseek_v4_rope) {
         if (state) {
             state->gathered_this_forward = false;
@@ -2613,11 +3663,53 @@ infinilm::InfinilmModel::Output DeepseekV4ForCausalLM::forward(const Input &inpu
     }
 
     prepare_v4_qli_metadata_before_kernels(input, forward_context, model_config_);
+    if (std::getenv("INFINILM_DIAG_MTPSTAGE") != nullptr) {
+        auto dbg_shape = [](const infinilm::runtime::Tensor &t) {
+            std::string s = " <null>";
+            if (t) {
+                s = " shape=[";
+                for (size_t i = 0; i < t->ndim(); ++i) {
+                    s += std::to_string(t->size(i));
+                    if (i + 1 < t->ndim()) s += ",";
+                }
+                s += "]";
+            }
+            return s;
+        };
+        std::fprintf(stderr, "[MTPSIDE] input_ids%s positions%s target%s\n",
+                     dbg_shape(input.input_ids.value()).c_str(),
+                     dbg_shape(input.position_ids.value()).c_str(),
+                     dbg_shape(input.target_hidden_states.value_or(infinilm::runtime::Tensor())).c_str());
+        std::fflush(stderr);
+    }
     if (input.target_hidden_states && mtp_) {
         auto mtp_hidden = mtp_->forward(input.position_ids.value(), input.input_ids.value(),
                                         input.target_hidden_states.value(), forward_context);
         auto &runtime = forward_context.require_runtime();
         auto mtp_logits = mtp_->logits(runtime, mtp_hidden);
+        // head_ is column-parallel, so mtp_logits is [batch, seq, vocab / tp].
+        // The sampler derives the vocabulary from the last axis, so gather the
+        // shards back into the full [batch, seq, vocab] layout here, using the
+        // same rank-major gather the main lm_head path uses below.
+        if (tp_size_ > 1) {
+            const auto &mtp_shape = mtp_logits->shape();
+            const size_t mtp_batch = mtp_shape[0];
+            const size_t mtp_seq = mtp_shape[1];
+            const size_t mtp_local_vocab = mtp_shape[2];
+            auto mtp_gathered = infinilm::runtime::Tensor::empty(
+                runtime,
+                {tp_size_ * mtp_batch * mtp_seq * mtp_local_vocab},
+                mtp_logits->dtype());
+            infinilm::engine::distributed::allgather_(
+                runtime, mtp_gathered,
+                mtp_logits->view({mtp_batch * mtp_seq * mtp_local_vocab}),
+                tp_comm_);
+            mtp_logits = mtp_gathered
+                ->view({tp_size_, mtp_batch, mtp_seq, mtp_local_vocab})
+                ->permute({1, 2, 0, 3})
+                ->contiguous(runtime)
+                ->view({mtp_batch, mtp_seq, tp_size_ * mtp_local_vocab});
+        }
         v4_debug_topk(runtime, mtp_logits, "mtp");
         return {mtp_logits, mtp_hidden};
     }
@@ -2642,8 +3734,77 @@ infinilm::InfinilmModel::Output DeepseekV4ForCausalLM::forward(const Input &inpu
             selected);
         target_hidden = selected->view({requests, 1, hidden_width});
     }
+    if (std::getenv("INFINILM_DIAG_DENSEPROBE") != nullptr) {
+        std::fprintf(stderr, "[FWDIN] target_hidden=[");
+        for (size_t d = 0; d < target_hidden->ndim(); ++d)
+            std::fprintf(stderr, "%s%lld", d ? "," : "", (long long)target_hidden->size(d));
+        std::fprintf(stderr, "] sample_all=%d\n", (int)input.sample_all_positions);
+        std::fflush(stderr);
+    }
     auto hidden = model_->head_hidden(runtime, target_hidden);
-    auto local_logits = lm_head_->forward(runtime, hidden);
+    if (std::getenv("INFINILM_DIAG_DENSEPROBE") != nullptr) {
+        std::fprintf(stderr, "[FWDHID] hidden=[");
+        for (size_t d = 0; d < hidden->ndim(); ++d)
+            std::fprintf(stderr, "%s%lld", d ? "," : "", (long long)hidden->size(d));
+        std::fprintf(stderr, "]\n");
+        std::fflush(stderr);
+    }
+    // MTP appends a few draft rows on top of the prompt batch (e.g. 4100 = 4096 + 4).
+    // aclnnAddmm picks a workspace-heavy tiling for such off-alignment shapes
+    // (~1 GB at [4100,4096] x [4096,vocab]), which cannot be satisfied once the
+    // KV pool owns most of HBM. Pad the rows to a 128 multiple so the aligned
+    // tiling is used, then trim the padded rows off the logits.
+    // MTP appends draft rows on top of the prompt (e.g. 4100 = 4096 + 4).
+    auto lm_hidden_width = static_cast<size_t>(hidden->size(hidden->ndim() - 1));
+    size_t lm_rows = static_cast<size_t>(hidden->numel() / lm_hidden_width);
+    size_t lm_pad_rows = 0;
+    if (lm_rows % 128 != 0) {
+        lm_pad_rows = 128 - (lm_rows % 128);
+    }
+    auto lm_input = hidden->ndim() == 2
+        ? hidden
+        : hidden->view({static_cast<infinilm::runtime::Size>(lm_rows),
+                        static_cast<infinilm::runtime::Size>(lm_hidden_width)});
+    const bool lm_do_pad = lm_pad_rows != 0 && std::getenv("INFINILM_DISABLE_LMPAD") == nullptr;
+    if (lm_do_pad) {
+        auto padded_shape = lm_input->shape();
+        padded_shape[0] = static_cast<infinilm::runtime::Size>(lm_rows + lm_pad_rows);
+        auto padded_full = infinilm::runtime::Tensor::empty(runtime, padded_shape, lm_input->dtype());
+        infinilm::execution::submit<infini::ops::Copy>(
+            runtime, infini::ops::Copy::DefaultConfig(runtime.device().type()),
+            lm_input, false,
+            padded_full->narrow({{0, 0, static_cast<infinilm::runtime::Size>(lm_rows)}}));
+        lm_input = padded_full;
+    }
+    ::infinilm::layers::linear::dense_probe_tag() = "LMHEAD";
+    auto local_logits_full = lm_head_->forward(runtime, lm_input);
+    ::infinilm::layers::linear::dense_probe_tag() = "?";
+    // MTP adds draft rows on top of the prompt, so the Gemm output carries
+    // lm_rows + lm_pad_rows rows. Rows are a packed [1, N, vocab] buffer after
+    // the allgather below; prefill only needs one row per request (its last
+    // token, which is s-1 in every request block) and verify needs one row per
+    // fed position, in which case every row is kept.
+    // Trim the pad rows before anything downstream sees them: the sampler derives
+    // its output count from the logits middle axis (see rank_worker.cpp), so a
+    // padded [1, rows + pad, vocab] buffer would make it emit one token per pad
+    // row as well. Flatten to [rows, width] first, narrow to the real rows, then
+    // restore the [1, rows, width] packed layout.
+    auto local_logits = local_logits_full;
+    {
+        const size_t width =
+            static_cast<size_t>(local_logits->size(local_logits->ndim() - 1));
+        const size_t all_rows =
+            static_cast<size_t>(local_logits->numel() / width);
+        if (all_rows != lm_rows) {
+            local_logits = local_logits
+                ->view({static_cast<infinilm::runtime::Size>(all_rows),
+                        static_cast<infinilm::runtime::Size>(width)})
+                ->narrow({{0, 0, static_cast<infinilm::runtime::Size>(lm_rows)}});
+        }
+        local_logits = local_logits->view(
+            {1, static_cast<infinilm::runtime::Size>(lm_rows),
+             static_cast<infinilm::runtime::Size>(width)});
+    }
     if (tp_size_ == 1) {
         v4_debug_topk(runtime, local_logits, "target");
         return {local_logits, target_hidden};
