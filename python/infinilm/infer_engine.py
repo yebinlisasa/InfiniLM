@@ -583,9 +583,15 @@ class InferEngine(_infinilm.InferEngine):
         top_p=None,
         nsa_owner_snapshot=None,
     ):
+        import os as _os
+        import sys as _sys
+        def _fp(tag):
+            if _os.environ.get("INFINILM_DIAG_FWDPROBE") == "1":
+                _sys.stderr.write("FWDPROBE %s\n" % tag)
+                _sys.stderr.flush()
         try:
-            output = super().forward(
-                self._build_input(
+            _fp("1_before_build_input")
+            _bfi = self._build_input(
                     input_ids,
                     position_ids=position_ids,
                     past_kv_lengths=past_kv_lengths,
@@ -593,6 +599,10 @@ class InferEngine(_infinilm.InferEngine):
                     input_offsets=input_offsets,
                     cu_seqlens=cu_seqlens,
                     block_tables=block_tables,
+                    ratio4_block_tables=ratio4_block_tables,
+                    ratio128_block_tables=ratio128_block_tables,
+                    state4_block_tables=state4_block_tables,
+                    state128_block_tables=state128_block_tables,
                     slot_mapping=slot_mapping,
                     pixel_values=pixel_values,
                     image_bound=image_bound,
@@ -606,11 +616,57 @@ class InferEngine(_infinilm.InferEngine):
                     top_p=top_p,
                     nsa_owner_snapshot=nsa_owner_snapshot,
                 )
-            )
+            if _os.environ.get("INFINILM_DIAG_FWDPROBE") == "1":
+                try:
+                    parts = []
+                    for _k, _v in sorted(_bfi.items()):
+                        try:
+                            _sh = list(getattr(_v, "shape", None) or [])
+                        except Exception:
+                            _sh = "?"
+                        if _sh:
+                            parts.append("%s%s" % (_k, _sh))
+                    _sys.stderr.write("FWDPROBE 2b_shapes %s\n" % " ".join(parts))
+                    _sys.stderr.flush()
+                except Exception as _e:
+                    _sys.stderr.write("FWDPROBE 2b_shapes FAILED %r\n" % (_e,))
+                    _sys.stderr.flush()
+            _fp("2_after_build_input")
+            output = super().forward(_bfi)
+            _fp("3_after_super_forward")
+            if _os.environ.get("INFINILM_DIAG_FWDPROBE") == "1":
+                def _attr(name):
+                    try:
+                        _v = getattr(output, name)
+                    except Exception as _e:
+                        _sys.stderr.write("FWDPROBE 3a_%s GETATTR_FAILED %r\n" % (name, _e))
+                        _sys.stderr.flush()
+                        return None
+                    try:
+                        _sh = list(getattr(_v, "shape", []))
+                    except Exception as _e:
+                        _sh = "shape_failed:%r" % (_e,)
+                    _sys.stderr.write("FWDPROBE 3a_%s type=%s shape=%s\n"
+                                      % (name, type(_v).__name__, _sh))
+                    _sys.stderr.flush()
+                    return _v
+                _o_ids = _attr("output_ids")
+                _o_lg  = _attr("logits")
+                _o_hs  = _attr("hidden_states")
+                _o_er  = _attr("execution_report")
+            # `output` owns the tensors returned below; keep it alive by
+            # passing it as the wrapper owner. Without this the three
+            # infinicore.Tensor views dangle once `output` is collected at the
+            # end of this scope, which surfaces as "free(): double free
+            # detected in tcache 2" when callers read them (MTP runner).
             return {
-                "output_ids": infinicore.Tensor(output.output_ids),
-                "logits": infinicore.Tensor(output.logits),
-                "hidden_states": infinicore.Tensor(output.hidden_states),
+                "output_ids": infinicore.Tensor(
+                    output.output_ids, owner=output
+                ),
+                "logits": infinicore.Tensor(output.logits, owner=output),
+                "hidden_states": infinicore.Tensor(
+                    output.hidden_states, owner=output
+                ),
                 "execution_report": output.execution_report,
             }
         except BaseException as e:

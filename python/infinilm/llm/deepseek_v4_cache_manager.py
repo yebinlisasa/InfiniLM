@@ -14,14 +14,6 @@ class SlidingWindowBlockManager:
         self.block_size = block_size
         self.sliding_window = sliding_window
 
-    @property
-    def num_blocks(self) -> int:
-        return self.manager.num_blocks
-
-    @property
-    def used_block_ids(self):
-        return self.manager.used_block_ids
-
     def _allocate_block(self) -> int:
         if not self.manager.can_allocate(1) and not self.manager.try_free_blocks(1):
             raise RuntimeError("No available sliding-window cache blocks")
@@ -114,6 +106,14 @@ class SlidingWindowBlockManager:
     # AttributeError. Delegate to the wrapped manager: block ids, block_size
     # and the owner table live there, so the semantics stay identical.
     # ------------------------------------------------------------------
+    @property
+    def num_blocks(self) -> int:
+        return self.manager.num_blocks
+
+    @property
+    def used_block_ids(self):
+        return self.manager.used_block_ids
+
     def can_allocate(self, num_required_blocks: int = 1) -> bool:
         return self.manager.can_allocate(num_required_blocks)
 
