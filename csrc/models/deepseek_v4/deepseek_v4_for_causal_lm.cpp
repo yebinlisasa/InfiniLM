@@ -883,9 +883,23 @@ infinilm::runtime::Tensor scale_indexer_input(
 infinilm::runtime::Tensor rotate_indexer_input(
     infinilm::runtime::Runtime &runtime, const infinilm::runtime::Tensor &input,
     const infinilm::runtime::Tensor &hadamard) {
-    auto projected = infinilm::layers::linear::dense_projection(
+    // Uniform 1/sqrt(width) scaling is deferred to the per-row quantization
+    // scale after DynamicQuantI8: for a positive constant s,
+    //   quant(s*y) == quant(y), scale(s*y) == s*scale(y).
+    // Multiplying the tiny per-row float scale avoids the bf16->fp32->bf16
+    // round-trip over the full [rows, head_dim] activation.
+    return infinilm::layers::linear::dense_projection(
         runtime, input, hadamard, std::nullopt);
-    return scale_indexer_input(runtime, projected, 1.0 / std::sqrt(input->shape().back()));
+}
+
+infinilm::runtime::Tensor scale_indexer_quant_scale(
+    infinilm::runtime::Runtime &runtime, const infinilm::runtime::Tensor &scale,
+    double factor) {
+    auto output = infinilm::runtime::Tensor::empty(runtime, scale->shape(), scale->dtype());
+    using Scale = infini::ops::Mul;
+    infinilm::execution::submit<Scale>(
+        runtime, Scale::DefaultConfig(runtime.device().type()), scale, factor, output);
+    return output;
 }
 
 void quantize_indexer_input(
@@ -932,7 +946,7 @@ infinilm::runtime::Tensor compressed_sparse_shared_kv_attention(
     const infinilm::runtime::Tensor &indexer_norm,
     const std::shared_ptr<infinilm::layers::RoPE> &rope,
     infinilm::global_state::ForwardContext &forward_context, bool shared_kv_written,
-    const std::function<void(const std::function<void()> &)> &parallel_projection) {
+    const std::function<void(const std::function<void()> &, const std::function<void()> &)> &parallel_projection) {
     if (compress_ratio != 4 && compress_ratio != 128) {
         throw std::invalid_argument("DeepseekV4 compressed attention requires ratio 4 or 128");
     }
@@ -1055,13 +1069,121 @@ infinilm::runtime::Tensor compressed_sparse_shared_kv_attention(
                 cmp_kv, compress_slots, compressed_kv);
         }
     };
+    // Ratio-4 exhaustive decode can write the indexer key/scale cache on a
+    // fourth stream in parallel with the projections and the main compressor.
+    bool exhaustive_parallel_index = compress_ratio == 4 && exhaustive
+                                  && parallel_projection && pipeline_indexer;
+    std::function<void()> exhaustive_index_task;
+    if (exhaustive_parallel_index) {
+        auto &indexer_state_cache = forward_context.kv_cache_vec.at(
+            cache_index(layer_idx, CacheSlot::IndexerState));
+        auto &indexer_key_cache = forward_context.kv_cache_vec.at(
+            cache_index(layer_idx, CacheSlot::IndexerKey));
+        auto &indexer_scale_cache = forward_context.kv_cache_vec.at(
+            cache_index(layer_idx, CacheSlot::IndexerScale));
+        if (!indexer_state_cache || !indexer_key_cache || !indexer_scale_cache
+            || !indexer_wkv || !indexer_wgate || !indexer_ape || !indexer_norm) {
+            throw std::invalid_argument("DeepseekV4 ratio-4 indexer state is incomplete");
+        }
+        const size_t indexer_coff = indexer_wkv->size(0) / indexer_head_dim;
+        if ((indexer_coff != 1 && indexer_coff != 2)
+            || indexer_wkv->size(0) != indexer_wgate->size(0)) {
+            throw std::invalid_argument("DeepseekV4 indexer compressor shape is invalid");
+        }
+        auto indexer_kv = infinilm::runtime::Tensor::empty(
+            runtime, {rows, indexer_head_dim}, hidden_states->dtype());
+        const auto device = runtime.device().type();
+        const bool vendor_quant = static_cast<bool>(indexer_hadamard);
+        auto indexer_key = indexer_kv;
+        exhaustive_index_task = [&, indexer_kv, indexer_coff, vendor_quant, device,
+                                 indexer_key, indexer_state_cache, indexer_key_cache,
+                                 indexer_scale_cache]() mutable {
+            infinilm::execution::submit<infini::ops::Compressor>(
+                runtime, infini::ops::Compressor::DefaultConfig(runtime.device().type()),
+                indexer_kv, indexer_state_cache, flat_hidden, indexer_wkv,
+                indexer_wgate, indexer_ape, indexer_norm,
+                compress_sin->view({rows, rope->rotary_dim()}),
+                compress_cos->view({rows, rope->rotary_dim()}),
+                state_block_table, *metadata.input_offsets,
+                *metadata.past_sequence_lengths,
+                static_cast<int64_t>(rope->rotary_dim()),
+                static_cast<int64_t>(compress_ratio), static_cast<int64_t>(indexer_coff),
+                1e-6, int64_t{2}, int64_t{1});
+            if (vendor_quant && !skip_compressed_scatter) {
+                indexer_key = rotate_indexer_input(runtime, indexer_kv, indexer_hadamard);
+            }
+            if (skip_compressed_scatter) {
+                return;
+            }
+            auto key_i8 = infinilm::runtime::Tensor::empty(
+                runtime, indexer_key->shape(), infinilm::runtime::DataType::kInt8);
+            auto scale_f32 = infinilm::runtime::Tensor::empty(
+                runtime, {rows, 1}, infinilm::runtime::DataType::kFloat32);
+            auto scale_f16 = infinilm::runtime::Tensor::empty(
+                runtime, scale_f32->shape(), infinilm::runtime::DataType::kFloat16);
+            quantize_indexer_input(runtime, indexer_key, key_i8, scale_f32, vendor_quant);
+            const auto quant_scale = vendor_quant
+                ? scale_indexer_quant_scale(
+                      runtime, scale_f32,
+                      1.0 / std::sqrt(static_cast<double>(indexer_head_dim)))
+                : scale_f32;
+            infinilm::execution::submit<infini::ops::Cast>(
+                runtime, infini::ops::Cast::DefaultConfig(device), quant_scale, scale_f16);
+            const auto scatter_config = infini::ops::ScatterNdUpdateV2::DefaultConfig(device);
+            infinilm::execution::submit<infini::ops::ScatterNdUpdateV2>(
+                runtime, scatter_config, indexer_key_cache, compress_slots, key_i8);
+            infinilm::execution::submit<infini::ops::ScatterNdUpdateV2>(
+                runtime, scatter_config, indexer_scale_cache, compress_slots, scale_f16);
+        };
+    }
+    // Ratio-4 QLI decode: start the indexer key compressor and Hadamard
+    // rotation on the fourth stream in the first parallel region, overlapping
+    // the main projections and main compressor. Quantization and cache
+    // scatters stay in the second region next to query preparation.
+    bool qli_parallel_key_prepare = compress_ratio == 4 && !exhaustive
+                                 && parallel_projection && pipeline_indexer;
+    std::function<void()> qli_prepare_key_task;
+    infinilm::runtime::Tensor qli_indexer_kv;
+    infinilm::runtime::Tensor qli_indexer_key;
+    if (qli_parallel_key_prepare) {
+        auto &qli_state_cache = forward_context.kv_cache_vec.at(
+            cache_index(layer_idx, CacheSlot::IndexerState));
+        if (!qli_state_cache || !indexer_wkv || !indexer_wgate
+            || !indexer_ape || !indexer_norm) {
+            throw std::invalid_argument("DeepseekV4 ratio-4 indexer state is incomplete");
+        }
+        const size_t indexer_coff = indexer_wkv->size(0) / indexer_head_dim;
+        if ((indexer_coff != 1 && indexer_coff != 2)
+            || indexer_wkv->size(0) != indexer_wgate->size(0)) {
+            throw std::invalid_argument("DeepseekV4 indexer compressor shape is invalid");
+        }
+        qli_indexer_kv = infinilm::runtime::Tensor::empty(
+            runtime, {rows, indexer_head_dim}, hidden_states->dtype());
+        qli_indexer_key = qli_indexer_kv;
+        qli_prepare_key_task = [&, indexer_coff]() {
+            infinilm::execution::submit<infini::ops::Compressor>(
+                runtime, infini::ops::Compressor::DefaultConfig(runtime.device().type()),
+                qli_indexer_kv, qli_state_cache, flat_hidden, indexer_wkv,
+                indexer_wgate, indexer_ape, indexer_norm,
+                compress_sin->view({rows, rope->rotary_dim()}),
+                compress_cos->view({rows, rope->rotary_dim()}),
+                state_block_table, *metadata.input_offsets,
+                *metadata.past_sequence_lengths,
+                static_cast<int64_t>(rope->rotary_dim()),
+                static_cast<int64_t>(compress_ratio), static_cast<int64_t>(indexer_coff),
+                1e-6, int64_t{2}, int64_t{1});
+            if (indexer_hadamard && !skip_compressed_scatter) {
+                qli_indexer_key = rotate_indexer_input(runtime, qli_indexer_kv, indexer_hadamard);
+            }
+        };
+    }
     if (parallel_projection) {
         // The compressor reads hidden states, not projected queries or sliding
         // KV. Both writes must finish before attention reads the two caches.
         parallel_projection([&] {
             compress_main();
             scatter_main();
-        });
+        }, qli_parallel_key_prepare ? qli_prepare_key_task : exhaustive_index_task);
     } else if (!pipeline_indexer) {
         compress_main();
         scatter_main();
@@ -1099,6 +1221,9 @@ infinilm::runtime::Tensor compressed_sparse_shared_kv_attention(
                             : table_capacity;
     infinilm::runtime::Tensor compressed_sparse_indices = empty_i32;
     if (compress_ratio == 4) {
+        if (exhaustive_parallel_index) {
+            compressed_sparse_indices = metadata.exhaustive_indices;
+        } else {
         auto &indexer_state_cache = forward_context.kv_cache_vec.at(
             cache_index(layer_idx, CacheSlot::IndexerState));
         auto &indexer_key_cache = forward_context.kv_cache_vec.at(
@@ -1115,8 +1240,10 @@ infinilm::runtime::Tensor compressed_sparse_shared_kv_attention(
             || indexer_wkv->size(0) != indexer_wgate->size(0)) {
             throw std::invalid_argument("DeepseekV4 indexer compressor shape is invalid");
         }
-        auto indexer_kv = infinilm::runtime::Tensor::empty(
-            runtime, {rows, indexer_head_dim}, query->dtype());
+        auto indexer_kv = qli_parallel_key_prepare
+                              ? qli_indexer_kv
+                              : infinilm::runtime::Tensor::empty(
+                                    runtime, {rows, indexer_head_dim}, query->dtype());
         const auto device = runtime.device().type();
         const bool vendor_quant = static_cast<bool>(indexer_hadamard);
         auto indexer_query_i8_flat = infinilm::runtime::Tensor::empty(
@@ -1125,7 +1252,7 @@ infinilm::runtime::Tensor compressed_sparse_shared_kv_attention(
             runtime, {query->size(0) * indexer_heads, 1}, infinilm::runtime::DataType::kFloat16);
         infinilm::runtime::Tensor indexer_weight_input, query_input;
 
-        auto indexer_key = indexer_kv;
+        auto indexer_key = qli_parallel_key_prepare ? qli_indexer_key : indexer_kv;
         const auto prepare_keys = [&] {
             infinilm::execution::submit<infini::ops::Compressor>(
                 runtime, infini::ops::Compressor::DefaultConfig(runtime.device().type()),
@@ -1171,6 +1298,11 @@ infinilm::runtime::Tensor compressed_sparse_shared_kv_attention(
                 runtime, indexer_query_scale_f16->shape(), infinilm::runtime::DataType::kFloat32);
             quantize_indexer_input(
                 runtime, query_input, indexer_query_i8_flat, scale, vendor_quant);
+            if (vendor_quant) {
+                scale = scale_indexer_quant_scale(
+                    runtime, scale,
+                    1.0 / std::sqrt(static_cast<double>(indexer_head_dim)));
+            }
             infinilm::execution::submit<infini::ops::Cast>(
                 runtime, infini::ops::Cast::DefaultConfig(device),
                 scale, indexer_query_scale_f16);
@@ -1187,8 +1319,13 @@ infinilm::runtime::Tensor compressed_sparse_shared_kv_attention(
             auto scale_f16 = infinilm::runtime::Tensor::empty(
                 runtime, scale_f32->shape(), infinilm::runtime::DataType::kFloat16);
             quantize_indexer_input(runtime, indexer_key, key_i8, scale_f32, vendor_quant);
+            const auto quant_scale = vendor_quant
+                ? scale_indexer_quant_scale(
+                      runtime, scale_f32,
+                      1.0 / std::sqrt(static_cast<double>(indexer_head_dim)))
+                : scale_f32;
             infinilm::execution::submit<infini::ops::Cast>(
-                runtime, infini::ops::Cast::DefaultConfig(device), scale_f32, scale_f16);
+                runtime, infini::ops::Cast::DefaultConfig(device), quant_scale, scale_f16);
             const auto scatter_config = infini::ops::ScatterNdUpdateV2::DefaultConfig(device);
             infinilm::execution::submit<infini::ops::ScatterNdUpdateV2>(
                 runtime, scatter_config, indexer_key_cache, compress_slots, key_i8);
@@ -1197,7 +1334,9 @@ infinilm::runtime::Tensor compressed_sparse_shared_kv_attention(
         };
 
         const auto write_index = [&] {
-            prepare_keys();
+            if (!qli_parallel_key_prepare) {
+                prepare_keys();
+            }
             update_keys();
         };
         const auto write_compressed = [&] {
@@ -1387,6 +1526,7 @@ infinilm::runtime::Tensor compressed_sparse_shared_kv_attention(
                 select_keys();
             }
         }
+        }
     }
 
     auto &sas_states = forward_context.deepseek_v4_sas_metadata;
@@ -1496,6 +1636,153 @@ hc_pre(infinilm::runtime::Runtime &runtime,
         y, post, comb, x, hc_fn, hc_scale, hc_base, hc_mult, sinkhorn_iters, norm_eps, hc_eps);
     return {y, post, comb};
 }
+
+namespace {
+
+bool hc_pre_norm_fusion_enabled() {
+    static const bool enabled = [] {
+        const char *value = std::getenv("INFINILM_DSV4_HCPRE_NORM_FUSION");
+        return value && std::string_view(value) == "1";
+    }();
+    return enabled;
+}
+
+bool hc_pre_norm_shape_supported(const infinilm::runtime::Tensor &x,
+                                 const infinilm::runtime::Tensor &gamma,
+                                 int64_t hc_mult,
+                                 infinilm::runtime::DataType gamma_dtype) {
+    if (!x || !gamma || x->ndim() != 4) return false;
+    const auto shape = x->shape();
+    const size_t tokens = shape[0] * shape[1];
+    if (tokens < 16 || tokens > 32) return false;
+    if (shape[2] != static_cast<size_t>(hc_mult)) return false;
+    if (x->dtype() != infinilm::runtime::DataType::kBFloat16) return false;
+    if (!x->is_contiguous()) return false;
+    if (gamma->dtype() != gamma_dtype) return false;
+    if (gamma->shape() != infinilm::runtime::Shape{shape[3]}) return false;
+    if (!gamma->is_contiguous()) return false;
+    return true;
+}
+
+std::tuple<infinilm::runtime::Tensor, infinilm::runtime::Tensor,
+           infinilm::runtime::Tensor, infinilm::runtime::Tensor,
+           infinilm::runtime::Tensor, infinilm::runtime::Tensor>
+hc_pre_and_normalize_attention(infinilm::runtime::Runtime &runtime,
+                               const infinilm::runtime::Tensor &x,
+                               const infinilm::runtime::Tensor &hc_fn,
+                               const infinilm::runtime::Tensor &hc_scale,
+                               const infinilm::runtime::Tensor &hc_base,
+                               const infinilm::layers::RMSNorm &norm,
+                               int64_t hc_mult, int64_t sinkhorn_iters,
+                               double norm_eps, double hc_eps) {
+    const auto gamma = norm.weight();
+    const bool fusion_ok = hc_pre_norm_fusion_enabled() &&
+        std::getenv("INFINILM_V4_HC_FALLBACK") == nullptr &&
+        runtime.device().type() == infinilm::runtime::Device::Type::kAscend &&
+        hc_pre_norm_shape_supported(x, gamma, hc_mult,
+                                    infinilm::runtime::DataType::kBFloat16);
+    if (std::getenv("INFINILM_DSV4_HCPRE_NORM_FUSION_DEBUG") != nullptr) {
+        static int dbg = 0;
+        if (dbg < 4) {
+            const bool has_x = static_cast<bool>(x);
+            const bool has_g = static_cast<bool>(gamma);
+            std::fprintf(stderr, "[hcpre_norm-dbg] attn ok=%d ndim=%d contig=%d dtype=%d gdtype=%d gdim0=%lld tokens=%lld enabled=%d\n",
+                (int)fusion_ok, has_x ? (int)x->ndim() : -1,
+                has_x ? (int)x->is_contiguous() : -1,
+                has_x ? (int)x->dtype() : -1,
+                has_g ? (int)gamma->dtype() : -1,
+                (has_g && gamma->ndim() > 0) ? (long long)gamma->shape()[0] : -1LL,
+                (has_x && x->ndim() == 4) ? (long long)(x->shape()[0] * x->shape()[1]) : -1LL,
+                (int)hc_pre_norm_fusion_enabled());
+            ++dbg;
+        }
+    }
+    if (fusion_ok) {
+        const auto shape = x->shape();
+        const size_t batch = shape[0], seq = shape[1], d = shape[3];
+        const size_t tokens = batch * seq;
+        const size_t streams = static_cast<size_t>(hc_mult);
+        auto post = infinilm::runtime::Tensor::empty(runtime, {batch, seq, streams}, infinilm::runtime::DataType::kFloat32);
+        auto comb = infinilm::runtime::Tensor::empty(runtime, {batch, seq, streams, streams}, infinilm::runtime::DataType::kFloat32);
+        auto norm_out = infinilm::runtime::Tensor::empty(runtime, {batch, seq, d}, infinilm::runtime::DataType::kBFloat16);
+        auto packed = infinilm::runtime::Tensor::empty(runtime, {tokens, d}, infinilm::runtime::DataType::kInt8);
+        auto scale = infinilm::runtime::Tensor::empty(runtime, {tokens, 1}, infinilm::runtime::DataType::kFloat32);
+        const auto norm_view = norm_out->view({tokens, d});
+        infinilm::execution::submit<infini::ops::HcPreNorm>(
+            runtime, infini::ops::HcPreNorm::DefaultConfig(runtime.device().type()),
+            norm_view, post->view({tokens, streams}),
+            comb->view({tokens, streams, streams}), norm_view,
+            packed, scale->view({tokens}), x->view({tokens, streams, d}),
+            hc_fn, hc_scale, hc_base, gamma, hc_mult, sinkhorn_iters,
+            int64_t{1}, norm_eps, hc_eps);
+        return {norm_out, packed, scale, post, comb, norm_out};
+    }
+    auto [attn_input, attn_post, attn_comb] = hc_pre(
+        runtime, x, hc_fn, hc_scale, hc_base, hc_mult, sinkhorn_iters,
+        norm_eps, hc_eps);
+    auto [normalized, packed, scale] = normalize_attention_input(
+        runtime, attn_input, norm);
+    return {normalized, packed, scale, attn_post, attn_comb, attn_input};
+}
+
+std::tuple<infinilm::runtime::Tensor, infinilm::runtime::Tensor,
+           infinilm::runtime::Tensor, infinilm::runtime::Tensor>
+hc_pre_and_norm_ffn(infinilm::runtime::Runtime &runtime,
+                    const infinilm::runtime::Tensor &x,
+                    const infinilm::runtime::Tensor &hc_fn,
+                    const infinilm::runtime::Tensor &hc_scale,
+                    const infinilm::runtime::Tensor &hc_base,
+                    const infinilm::layers::RMSNorm &norm,
+                    int64_t hc_mult, int64_t sinkhorn_iters,
+                    double norm_eps, double hc_eps) {
+    const auto gamma = norm.weight();
+    const bool fusion_ok = hc_pre_norm_fusion_enabled() &&
+        std::getenv("INFINILM_V4_HC_FALLBACK") == nullptr &&
+        runtime.device().type() == infinilm::runtime::Device::Type::kAscend &&
+        hc_pre_norm_shape_supported(x, gamma, hc_mult,
+                                    infinilm::runtime::DataType::kFloat32);
+    if (std::getenv("INFINILM_DSV4_HCPRE_NORM_FUSION_DEBUG") != nullptr) {
+        static int dbg = 0;
+        if (dbg < 4) {
+            const bool has_x = static_cast<bool>(x);
+            const bool has_g = static_cast<bool>(gamma);
+            std::fprintf(stderr, "[hcpre_norm-dbg] ffn ok=%d ndim=%d contig=%d dtype=%d gdtype=%d gdim0=%lld tokens=%lld enabled=%d\n",
+                (int)fusion_ok, has_x ? (int)x->ndim() : -1,
+                has_x ? (int)x->is_contiguous() : -1,
+                has_x ? (int)x->dtype() : -1,
+                has_g ? (int)gamma->dtype() : -1,
+                (has_g && gamma->ndim() > 0) ? (long long)gamma->shape()[0] : -1LL,
+                (has_x && x->ndim() == 4) ? (long long)(x->shape()[0] * x->shape()[1]) : -1LL,
+                (int)hc_pre_norm_fusion_enabled());
+            ++dbg;
+        }
+    }
+    if (fusion_ok) {
+        const auto shape = x->shape();
+        const size_t batch = shape[0], seq = shape[1], d = shape[3];
+        const size_t tokens = batch * seq;
+        const size_t streams = static_cast<size_t>(hc_mult);
+        auto post = infinilm::runtime::Tensor::empty(runtime, {batch, seq, streams}, infinilm::runtime::DataType::kFloat32);
+        auto comb = infinilm::runtime::Tensor::empty(runtime, {batch, seq, streams, streams}, infinilm::runtime::DataType::kFloat32);
+        auto norm_out = infinilm::runtime::Tensor::empty(runtime, {batch, seq, d}, infinilm::runtime::DataType::kBFloat16);
+        const auto placeholder = norm_out->view({tokens, d});
+        infinilm::execution::submit<infini::ops::HcPreNorm>(
+            runtime, infini::ops::HcPreNorm::DefaultConfig(runtime.device().type()),
+            placeholder, post->view({tokens, streams}),
+            comb->view({tokens, streams, streams}), placeholder,
+            placeholder, placeholder, x->view({tokens, streams, d}),
+            hc_fn, hc_scale, hc_base, gamma, hc_mult, sinkhorn_iters,
+            int64_t{3}, norm_eps, hc_eps);
+        return {norm_out, post, comb, norm_out};
+    }
+    auto [ffn_input, ffn_post, ffn_comb] = hc_pre(
+        runtime, x, hc_fn, hc_scale, hc_base, hc_mult, sinkhorn_iters,
+        norm_eps, hc_eps);
+    ffn_input = norm.forward(runtime, ffn_input);
+    return {ffn_input, ffn_post, ffn_comb, ffn_input};
+}
+
+}  // namespace
 
 infinilm::runtime::Tensor hc_post(infinilm::runtime::Runtime &runtime,
                                   const infinilm::runtime::Tensor &x,
@@ -1778,9 +2065,9 @@ infinilm::runtime::Tensor DeepseekV4MLA::forward(const infinilm::runtime::Tensor
         q_linear = q_norm_output->view({batch, seq, local_heads_ * head_dim_});
     };
     const bool parallel_compressor = split_kv
-                                  && (compress_ratio_ == 128 || !forward_context.attn_metadata.exhaustive_indices)
                                   && std::getenv("INFINILM_DSV4_PARALLEL_COMPRESSOR") != nullptr;
-    const auto project_split = [&](const std::function<void()> &compress) {
+    const auto project_split = [&](const std::function<void()> &compress,
+                                   const std::function<void()> &index) {
         const size_t start_position = forward_context.attn_metadata.first_past_sequence_length.value_or(0);
         // Match the Ascend decode schedule. Finish rotary and sliding KV
         // scatter on the second stream before compressed attention consumes it.
@@ -1793,11 +2080,11 @@ infinilm::runtime::Tensor DeepseekV4MLA::forward(const infinilm::runtime::Tensor
             project_q();
             normalize_heads();
             q_rope = q_linear->view({seq, local_heads_, head_dim_})->contiguous(runtime);
-            apply_v4_partial_rope(runtime, q_rope, rope_, forward_context, start_position, rope_positions, false); }, compress);
+            apply_v4_partial_rope(runtime, q_rope, rope_, forward_context, start_position, rope_positions, false); }, compress, index);
     };
     if (split_kv) {
         if (!parallel_compressor) {
-            project_split({});
+            project_split({}, {});
         }
     } else {
         if (use_aux_stream) {
@@ -1879,9 +2166,13 @@ infinilm::runtime::Tensor DeepseekV4MLA::forward(const infinilm::runtime::Tensor
             const auto project_weights = [&] {
                 return indexer_weights_proj_->forward(runtime, hidden_flat)->view({seq, indexer_heads_});
             };
-            std::function<void(const std::function<void()> &)> parallel_projection;
+            std::function<void(const std::function<void()> &,
+                               const std::function<void()> &)> parallel_projection;
             if (parallel_compressor) {
-                parallel_projection = project_split;
+                parallel_projection = [&](const std::function<void()> &compress,
+                                          const std::function<void()> &index) {
+                    project_split(compress, index);
+                };
             }
             attn_out = compressed_sparse_shared_kv_attention(
                 runtime, q_rope, k_rope, hidden, project_query,
@@ -2520,18 +2811,18 @@ infinilm::runtime::Tensor DeepseekV4DecoderLayer::forward(const infinilm::runtim
                                                           infinilm::runtime::Tensor &residual,
                                                           infinilm::global_state::ForwardContext &forward_context) const {
     auto &runtime = forward_context.require_runtime();
-    auto [attn_input, attn_post, attn_comb] = hc_pre(
-        runtime, hidden_states, hc_attn_fn_, hc_attn_scale_, hc_attn_base_, 4,
-        hc_sinkhorn_iters_, 1e-6, 1e-6);
-    auto [normalized_attn, attn_packed, attn_scale] = normalize_attention_input(
-        runtime, attn_input, *attn_norm_);
+    auto [normalized_attn, attn_packed, attn_scale, attn_post, attn_comb, attn_fused_y] =
+        hc_pre_and_normalize_attention(
+            runtime, hidden_states, hc_attn_fn_, hc_attn_scale_, hc_attn_base_,
+            *attn_norm_, 4, hc_sinkhorn_iters_, 1e-6, 1e-6);
+    (void)attn_fused_y;
     auto attn_output = attn_->forward(
         positions, normalized_attn, forward_context, attn_packed, attn_scale);
     auto after_attn = hc_post(runtime, attn_output, hidden_states, attn_post, attn_comb);
-    auto [ffn_input, ffn_post, ffn_comb] = hc_pre(
-        runtime, after_attn, hc_ffn_fn_, hc_ffn_scale_, hc_ffn_base_, 4,
-        hc_sinkhorn_iters_, 1e-6, 1e-6);
-    ffn_input = ffn_norm_->forward(runtime, ffn_input);
+    auto [ffn_input, ffn_post, ffn_comb, ffn_fused_y] = hc_pre_and_norm_ffn(
+        runtime, after_attn, hc_ffn_fn_, hc_ffn_scale_, hc_ffn_base_,
+        *ffn_norm_, 4, hc_sinkhorn_iters_, 1e-6, 1e-6);
+    (void)ffn_fused_y;
     auto ffn_output = ffn_->forward(runtime, ffn_input, input_ids, forward_context);
     hidden_states = hc_post(runtime, ffn_output, after_attn, ffn_post, ffn_comb);
     residual = hidden_states;
@@ -2695,20 +2986,22 @@ infinilm::runtime::Tensor DeepseekV4MTP::forward(
         runtime, infini::ops::Add::DefaultConfig(runtime.device().type()),
         expanded_embedding, target_projection, x);
 
-    auto [attn_input, attn_post, attn_comb] = hc_pre(
-        runtime, x, hc_attn_fn_, hc_attn_scale_, hc_attn_base_,
-        static_cast<int64_t>(hc_mult_), hc_sinkhorn_iters_, norm_eps_, hc_eps_);
-    auto [normalized_attn, attn_packed, attn_scale] = normalize_attention_input(
-        runtime, attn_input, *attn_norm_);
+    auto [normalized_attn, attn_packed, attn_scale, attn_post, attn_comb, attn_fused_y] =
+        hc_pre_and_normalize_attention(
+            runtime, x, hc_attn_fn_, hc_attn_scale_, hc_attn_base_,
+            *attn_norm_, static_cast<int64_t>(hc_mult_), hc_sinkhorn_iters_,
+            norm_eps_, hc_eps_);
+    (void)attn_fused_y;
     auto attn_output = attn_->forward(
         positions, normalized_attn, forward_context, attn_packed, attn_scale);
     auto after_attn = hc_post(
         runtime, attn_output, x, attn_post, attn_comb);
 
-    auto [ffn_input, ffn_post, ffn_comb] = hc_pre(
+    auto [ffn_input, ffn_post, ffn_comb, ffn_fused_y] = hc_pre_and_norm_ffn(
         runtime, after_attn, hc_ffn_fn_, hc_ffn_scale_, hc_ffn_base_,
-        static_cast<int64_t>(hc_mult_), hc_sinkhorn_iters_, norm_eps_, hc_eps_);
-    ffn_input = ffn_norm_->forward(runtime, ffn_input);
+        *ffn_norm_, static_cast<int64_t>(hc_mult_), hc_sinkhorn_iters_,
+        norm_eps_, hc_eps_);
+    (void)ffn_fused_y;
     auto ffn_output = ffn_->forward(
         runtime, ffn_input, input_ids, forward_context);
     auto output = hc_post(
