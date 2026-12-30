@@ -22,6 +22,7 @@ private:
     infini::rt::runtime::Stream graph_aux_stream_ = nullptr;
     bool recording_parallel_region_{false};
     infini::rt::runtime::Stream graph_extra_stream_ = nullptr;
+    infini::rt::runtime::Stream graph_extra2_stream_ = nullptr;
     infini::rt::runtime::Stream recording_aux_stream_ = nullptr;
     std::vector<std::shared_ptr<Memory>> graph_aux_branch_allocations_;
     void recordGraphStreamDependency(infini::rt::runtime::Stream source,
@@ -57,7 +58,8 @@ public:
     infini::rt::runtime::Stream graphSubmissionStream() const;
     bool recordingParallelRegion() const;
     void recordGraphParallelBranches(const std::function<void()> &auxiliary,
-                                     const std::function<void()> &primary, const std::function<void()> &extra = {});
+                                     const std::function<void()> &primary, const std::function<void()> &extra = {},
+                                     const std::function<void()> &extra2 = {});
 
     void syncStream();
     void syncDevice();

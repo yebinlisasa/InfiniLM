@@ -111,6 +111,10 @@ Runtime::~Runtime() noexcept {
     }
 
     graph_manager_.reset();
+    if (graph_extra2_stream_) {
+        auto status = infini::rt::runtime::StreamDestroy(graph_extra2_stream_);
+        warn_runtime_cleanup_failure("destroying the second extra graph stream", status);
+    }
     if (graph_extra_stream_) {
         auto status = infini::rt::runtime::StreamDestroy(graph_extra_stream_);
         warn_runtime_cleanup_failure("destroying the extra graph stream", status);
@@ -172,7 +176,8 @@ void Runtime::recordGraphStreamDependency(infini::rt::runtime::Stream source,
 }
 
 void Runtime::recordGraphParallelBranches(const std::function<void()> &auxiliary,
-                                          const std::function<void()> &primary, const std::function<void()> &extra) {
+                                          const std::function<void()> &primary, const std::function<void()> &extra,
+                                          const std::function<void()> &extra2) {
     assertOwnerThread();
     if (device_.type() != Device::Type::kAscend || !isGraphRecording() || recording_parallel_region_) {
         throw std::logic_error("parallel graph branches require an outer Ascend capture");
@@ -184,13 +189,25 @@ void Runtime::recordGraphParallelBranches(const std::function<void()> &auxiliary
     if (extra && !graph_extra_stream_) {
         INFINILM_CHECK_ERROR(infini::rt::runtime::StreamCreate(&graph_extra_stream_));
     }
+    if (extra2 && !graph_extra2_stream_) {
+        INFINILM_CHECK_ERROR(infini::rt::runtime::StreamCreate(&graph_extra2_stream_));
+    }
     recording_parallel_region_ = true;
     try {
         recordGraphStreamDependency(stream_, graph_aux_stream_);
-        // Both auxiliary streams only depend on the preceding primary work.
+        // All auxiliary streams only depend on the preceding primary work.
         // Their allocations stay live until all joins have been recorded.
         if (extra) {
             recordGraphStreamDependency(stream_, graph_extra_stream_);
+        }
+        if (extra2) {
+            recordGraphStreamDependency(stream_, graph_extra2_stream_);
+        }
+        if (extra2) {
+            recording_aux_stream_ = graph_extra2_stream_;
+            extra2();
+        }
+        if (extra) {
             recording_aux_stream_ = graph_extra_stream_;
             extra();
         }
@@ -201,6 +218,9 @@ void Runtime::recordGraphParallelBranches(const std::function<void()> &auxiliary
         recordGraphStreamDependency(graph_aux_stream_, stream_);
         if (extra) {
             recordGraphStreamDependency(graph_extra_stream_, stream_);
+        }
+        if (extra2) {
+            recordGraphStreamDependency(graph_extra2_stream_, stream_);
         }
         graph_aux_branch_allocations_.clear();
     } catch (...) {
